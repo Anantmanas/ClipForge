@@ -71,54 +71,36 @@ export async function getVideoMetadata(filePath: string): Promise<VideoMetadata>
   }
 }
 
-function buildCropFilter(
-  srcWidth: number,
-  srcHeight: number,
+function getOutputDimensions(
+  quality: Quality,
   aspectRatio: AspectRatio
-): string {
-  const [targetW, targetH] = aspectRatio.split(':').map(Number)
-  const targetAspect = targetW / targetH
-  const srcAspect = srcWidth / srcHeight
-
-  let cropW: number
-  let cropH: number
-
-  if (srcAspect > targetAspect) {
-    // Source is wider — crop sides
-    cropH = srcHeight
-    cropW = Math.round(srcHeight * targetAspect)
-  } else {
-    // Source is taller — crop top/bottom
-    cropW = srcWidth
-    cropH = Math.round(srcWidth / targetAspect)
-  }
-
-  const x = Math.round((srcWidth - cropW) / 2)
-  const y = Math.round((srcHeight - cropH) / 2)
-
-  return `crop=${cropW}:${cropH}:${x}:${y}`
-}
-
-function buildScaleFilter(quality: Quality, aspectRatio: AspectRatio): string {
-  const [w, h] = aspectRatio.split(':').map(Number)
-  // Pick the long edge based on aspect orientation: portrait uses height as long edge, landscape uses width.
+): { width: number; height: number } {
+  const shortEdge = quality === '1080p' ? 1080 : 720
   const longEdge = quality === '1080p' ? 1920 : 1280
-  const targetAspect = w / h
+
   let width: number
   let height: number
-  if (targetAspect >= 1) {
-    // Landscape or square: long edge is width
-    width = longEdge
-    height = Math.round(longEdge / targetAspect)
-  } else {
-    // Portrait: long edge is height
+
+  if (aspectRatio === '9:16') {
+    width = shortEdge
     height = longEdge
-    width = Math.round(longEdge * targetAspect)
+  } else if (aspectRatio === '1:1') {
+    width = shortEdge
+    height = shortEdge
+  } else {
+    width = longEdge
+    height = shortEdge
   }
+
   // Ensure dimensions are divisible by 2 (H.264 requirement)
   const safeW = width % 2 === 0 ? width : width + 1
   const safeH = height % 2 === 0 ? height : height + 1
-  return `scale=${safeW}:${safeH}`
+  return { width: safeW, height: safeH }
+}
+
+function buildFrameFilter(width: number, height: number): string {
+  // Let FFmpeg use true post-rotation decoded dimensions, cover target frame, center-crop, and force square pixels.
+  return `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1`
 }
 
 interface Caption {
@@ -144,6 +126,7 @@ function buildCaptionFilter(
     ? `fontfile='${escapeFFmpegPath(process.env.FONT_FILE)}':`
     : ''
   const y = Math.round(videoHeight * 0.8)
+  const fontSize = Math.max(24, Math.min(48, Math.round(videoHeight * 0.038)))
 
   // Write each caption to a text file with expansion=none so :, %, ', ;, and newlines never break FFmpeg
   const filters = captions.map((cap, idx) => {
@@ -153,7 +136,7 @@ function buildCaptionFilter(
       `drawtext=${fontOption}` +
       `textfile='${escapeFFmpegPath(textPath)}':` +
       `expansion=none:` +
-      `fontsize=42:fontcolor=white:` +
+      `fontsize=${fontSize}:fontcolor=white:` +
       `borderw=3:bordercolor=black@0.8:` +
       `x=(w-text_w)/2:y=${y}:` +
       `enable='between(t,${cap.start},${cap.end})'`
@@ -174,11 +157,9 @@ export async function renderClip(params: {
   const { inputPath, outputPath, startTime, endTime, aspectRatio, quality, captions } = params
   fs.mkdirSync(path.dirname(outputPath), { recursive: true })
 
-  const meta = await getVideoMetadata(inputPath)
-  const cropFilter = buildCropFilter(meta.width, meta.height, aspectRatio)
-  const scaleFilter = buildScaleFilter(quality, aspectRatio)
-
-  const filterParts = [cropFilter, scaleFilter]
+  const { width: outWidth, height: outHeight } = getOutputDimensions(quality, aspectRatio)
+  const filterParts = [buildFrameFilter(outWidth, outHeight)]
+  console.log(`[processor] Rendering clip: ${aspectRatio} ${quality} (${outWidth}x${outHeight})`)
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clipforge-render-'))
 
   try {
@@ -193,11 +174,7 @@ export async function renderClip(params: {
         }))
 
       if (relativeCaptions.length > 0) {
-        const [targetW, targetH] = aspectRatio.split(':').map(Number)
-        const longEdge = quality === '1080p' ? 1920 : 1280
-        const targetAspect = targetW / targetH
-        const outputHeight = targetAspect >= 1 ? Math.round(longEdge / targetAspect) : longEdge
-        filterParts.push(buildCaptionFilter(relativeCaptions, outputHeight, workDir))
+        filterParts.push(buildCaptionFilter(relativeCaptions, outHeight, workDir))
       }
     }
 

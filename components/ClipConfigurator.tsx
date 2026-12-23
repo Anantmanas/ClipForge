@@ -131,16 +131,11 @@ function StudioSwitch({
 }
 
 function getResolution(aspectRatio: AspectRatio, quality: Quality): string {
+  const shortEdge = quality === '1080p' ? 1080 : 720
   const longEdge = quality === '1080p' ? 1920 : 1280
-  if (aspectRatio === '9:16') {
-    const w = Math.round((longEdge * 9) / 16)
-    return `${w % 2 === 0 ? w : w + 1}×${longEdge}`
-  }
-  if (aspectRatio === '1:1') {
-    return `${longEdge}×${longEdge}`
-  }
-  const h = Math.round((longEdge * 9) / 16)
-  return `${longEdge}×${h % 2 === 0 ? h : h + 1}`
+  if (aspectRatio === '9:16') return `${shortEdge}×${longEdge}`
+  if (aspectRatio === '1:1') return `${shortEdge}×${shortEdge}`
+  return `${longEdge}×${shortEdge}`
 }
 
 function FramePreview({

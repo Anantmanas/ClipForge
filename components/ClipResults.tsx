@@ -176,7 +176,7 @@ function ClipCard({
                 controls
                 playsInline
                 preload="metadata"
-                className="h-full w-full bg-black object-cover"
+                className="h-full w-full bg-black object-contain"
               />
             </div>
           </div>
