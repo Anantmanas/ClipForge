@@ -2,45 +2,62 @@ import { Queue, Worker } from 'bullmq'
 import Redis from 'ioredis'
 import { runPipeline } from '../pipeline'
 
-const redisUrl = process.env.REDIS_URL
-
 const globalForQueue = globalThis as unknown as {
   queueConnection?: Redis
   workerConnection?: Redis
   videoQueue?: Queue
   videoWorker?: Worker
+  lastQueueConnResetLog?: Record<string, number>
 }
 
-function createRedisConnection(label: string): Redis {
-  const conn = new Redis(redisUrl!, {
-    maxRetriesPerRequest: null, // Required by BullMQ
+function createRedisConnection(label: 'Queue' | 'Worker', redisUrl: string): Redis {
+  const isWorker = label === 'Worker'
+  const conn = new Redis(redisUrl, {
+    maxRetriesPerRequest: isWorker ? null : 2, // BullMQ requires null only on Worker
     enableReadyCheck: false,
+    connectTimeout: 5000,
+    ...(isWorker ? {} : { commandTimeout: 5000 }),
     keepAlive: 30000,
+    retryStrategy(times: number) {
+      if (times > 5) return Math.min(times * 500, 10000)
+      return Math.min(times * 200, 2000)
+    },
     reconnectOnError: (err) => {
       const targetErrors = ['READONLY', 'ECONNRESET', 'ETIMEDOUT']
       return targetErrors.some((e) => err.message.includes(e))
     },
   })
-  conn.on('error', (err: any) => {
-    // Upstash closes idle TCP sockets; ioredis reconnects automatically
-    if (err?.code === 'ECONNRESET') return
+  conn.on('error', (err: Error) => {
+    // Rate-limit ECONNRESET logs so TLS mismatches remain visible without flooding stdout
+    if ((err as NodeJS.ErrnoException).code === 'ECONNRESET') {
+      const now = Date.now()
+      globalForQueue.lastQueueConnResetLog ??= {}
+      const last = globalForQueue.lastQueueConnResetLog[label] ?? 0
+      if (now - last > 30000) {
+        globalForQueue.lastQueueConnResetLog[label] = now
+        console.warn(`[ioredis] ${label} ECONNRESET (check REDIS_URL scheme/TLS; will retry):`, err.message)
+      }
+      return
+    }
     console.error(`[ioredis] ${label} Redis connection error:`, err)
   })
   return conn
 }
 
 export function getRedisConnection(): Redis | undefined {
+  const redisUrl = process.env.REDIS_URL
   if (!redisUrl) return undefined
   if (!globalForQueue.queueConnection) {
-    globalForQueue.queueConnection = createRedisConnection('Queue')
+    globalForQueue.queueConnection = createRedisConnection('Queue', redisUrl)
   }
   return globalForQueue.queueConnection
 }
 
 function getWorkerConnection(): Redis | undefined {
+  const redisUrl = process.env.REDIS_URL
   if (!redisUrl) return undefined
   if (!globalForQueue.workerConnection) {
-    globalForQueue.workerConnection = createRedisConnection('Worker')
+    globalForQueue.workerConnection = createRedisConnection('Worker', redisUrl)
   }
   return globalForQueue.workerConnection
 }

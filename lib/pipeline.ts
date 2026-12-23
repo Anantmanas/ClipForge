@@ -1,4 +1,5 @@
 import path from 'path'
+import os from 'os'
 import fs from 'fs'
 import { JobOptions, JobState } from '@/types'
 import { jobStore } from './store'
@@ -8,15 +9,25 @@ import { findViralClips, generateCaptions } from './ai/analyzer'
 import { renderClip } from './video/processor'
 
 function tempDir(): string {
-  const d = process.env.TEMP_DIR ?? path.join(process.cwd(), 'tmp')
+  const d = process.env.TEMP_DIR
+    ? path.resolve(process.env.TEMP_DIR)
+    : process.env.VERCEL
+      ? path.join(os.tmpdir(), 'clipforge')
+      : path.join(process.cwd(), 'tmp')
   fs.mkdirSync(d, { recursive: true })
   return d
 }
 
-function outputDir(): string {
-  const d = process.env.OUTPUT_DIR ?? path.join(process.cwd(), 'public', 'outputs')
+function outputDir(): { dir: string; urlPrefix: string } {
+  const publicOutputs = path.join(process.cwd(), 'public', 'outputs')
+  const d = process.env.OUTPUT_DIR
+    ? path.resolve(process.env.OUTPUT_DIR)
+    : process.env.VERCEL
+      ? path.join(os.tmpdir(), 'clipforge-outputs')
+      : publicOutputs
   fs.mkdirSync(d, { recursive: true })
-  return d
+  const urlPrefix = d === publicOutputs ? '/outputs' : '/api/outputs'
+  return { dir: d, urlPrefix }
 }
 
 async function progress(jobId: string, status: JobState['status'], pct: number, msg: string) {
@@ -29,9 +40,14 @@ export async function runPipeline(jobId: string, options: JobOptions): Promise<v
   fs.mkdirSync(tmp, { recursive: true })
 
   try {
+    if (options.addBroll) {
+      console.warn(`[${jobId}] addBroll requested, but B-roll insertion is not yet implemented — skipping.`)
+    }
+
     // 1. Download
     await progress(jobId, 'downloading', 5, 'Downloading video…')
-    const downloaded = await downloadVideo(options.url, tmp, jobId)
+    const maxHeight = options.quality === '720p' ? 720 : 1080
+    const downloaded = await downloadVideo(options.url, tmp, jobId, maxHeight)
     await jobStore.update(jobId, {
       videoTitle: downloaded.title,
       videoDuration: downloaded.duration,
@@ -52,19 +68,24 @@ export async function runPipeline(jobId: string, options: JobOptions): Promise<v
     }
     await jobStore.update(jobId, { candidates })
 
-    // 4. Render requested number of clips (options.numClips)
+    // 4. Captions + Render requested number of clips (options.numClips)
     const numToRender = Math.min(options.numClips ?? 1, candidates.length)
+    const { dir: outDir, urlPrefix } = outputDir()
 
     for (let i = 0; i < numToRender; i++) {
       const clip = candidates[i]
-      await progress(jobId, 'rendering', 60 + Math.round((i / numToRender) * 35), `Rendering clip ${i + 1} of ${numToRender}…`)
 
+      if (options.addCaptions) {
+        await progress(jobId, 'captioning', 55 + Math.round((i / numToRender) * 5), `Generating captions for clip ${i + 1} of ${numToRender}…`)
+      }
       const captions = options.addCaptions
         ? await generateCaptions(segments, clip.startTime, clip.endTime)
         : []
 
+      await progress(jobId, 'rendering', 60 + Math.round((i / numToRender) * 35), `Rendering clip ${i + 1} of ${numToRender}…`)
+
       const clipOutFile = `${jobId}_clip${i + 1}_${options.aspectRatio.replace(':', 'x')}_${options.quality}.mp4`
-      const clipOutputPath = path.join(outputDir(), clipOutFile)
+      const clipOutputPath = path.join(outDir, clipOutFile)
 
       await renderClip({
         inputPath: downloaded.filePath,
@@ -77,17 +98,21 @@ export async function runPipeline(jobId: string, options: JobOptions): Promise<v
       })
 
       clip.outputPath = clipOutputPath
-      clip.outputUrl = `/outputs/${clipOutFile}`
+      clip.outputUrl = `${urlPrefix}/${clipOutFile}`
     }
 
+    // Atomically write final clip metadata together with 'done' status
     const best = candidates[0]
-    await progress(jobId, 'done', 100, 'Clips ready!')
     await jobStore.update(jobId, {
+      status: 'done',
+      progress: 100,
+      message: 'Clips ready!',
       selectedClip: best,
-      candidates, // Save updated candidates with outputUrls
+      candidates,
       outputPath: best.outputPath,
       outputUrl: best.outputUrl,
     })
+    console.log(`[${jobId}] [done] 100% — Clips ready!`)
 
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)

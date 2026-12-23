@@ -11,16 +11,39 @@ export function formatDuration(seconds: number): string {
   return `${m}:${s.toString().padStart(2, '0')}`
 }
 
+const ALLOWED_YT_HOSTS = new Set([
+  'youtube.com',
+  'www.youtube.com',
+  'm.youtube.com',
+  'youtu.be',
+])
+
+const VIDEO_ID_RE = /^[a-zA-Z0-9_-]{11}$/
+
 export function extractVideoId(url: string): string | null {
-  const patterns = [
-    /(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/embed\/)([^&\n?#]+)/,
-    /youtube\.com\/shorts\/([^&\n?#]+)/,
-  ]
-  for (const pattern of patterns) {
-    const match = url.match(pattern)
-    if (match) return match[1]
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    return null
   }
-  return null
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null
+
+  const host = parsed.hostname.toLowerCase()
+  if (!ALLOWED_YT_HOSTS.has(host)) return null
+
+  if (host === 'youtu.be') {
+    const id = parsed.pathname.slice(1).split('/')[0]
+    return VIDEO_ID_RE.test(id) ? id : null
+  }
+
+  if (parsed.pathname === '/watch') {
+    const id = parsed.searchParams.get('v') ?? ''
+    return VIDEO_ID_RE.test(id) ? id : null
+  }
+
+  const pathMatch = parsed.pathname.match(/^\/(?:embed|shorts)\/([a-zA-Z0-9_-]{11})(?:\/|$)/)
+  return pathMatch ? pathMatch[1] : null
 }
 
 export function isValidYouTubeUrl(url: string): boolean {

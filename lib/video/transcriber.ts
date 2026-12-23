@@ -4,23 +4,37 @@ import path from 'path'
 import fs from 'fs'
 import OpenAI from 'openai'
 import { TranscriptSegment } from '@/types'
+import { resolveFFmpegPath } from './ffmpeg-bin'
 
 const execFileAsync = promisify(execFile)
+const MAX_UPLOAD_BYTES = 24.5 * 1024 * 1024 // Stay safely under Groq/OpenAI 25 MB upload limit
 
 async function extractAudio(videoPath: string, audioPath: string): Promise<void> {
-  const ffmpegBin = process.env.FFMPEG_PATH ?? 'ffmpeg'
-  await execFileAsync(ffmpegBin, [
-    '-i', videoPath,
-    '-vn',
-    '-ar', '16000',
-    '-ac', '1',
-    '-f', 'wav',
-    '-y',
-    audioPath,
-  ])
+  const ffmpegBin = resolveFFmpegPath()
+  // Compressed mono 16kHz 32kbps MP3 (~240 KB/min vs ~1.92 MB/min uncompressed WAV)
+  await execFileAsync(
+    ffmpegBin,
+    [
+      '-i', videoPath,
+      '-vn',
+      '-ar', '16000',
+      '-ac', '1',
+      '-b:a', '32k',
+      '-f', 'mp3',
+      '-y',
+      audioPath,
+    ],
+    { timeout: 120_000, maxBuffer: 10 * 1024 * 1024 }
+  )
 }
 
 async function transcribeWithOpenAI(audioPath: string): Promise<TranscriptSegment[]> {
+  const stat = fs.statSync(audioPath)
+  if (stat.size > MAX_UPLOAD_BYTES) {
+    const mb = (stat.size / (1024 * 1024)).toFixed(1)
+    throw new Error(`Extracted audio is too large for Whisper API (${mb} MB, limit 25 MB). Try a shorter video.`)
+  }
+
   let apiKey: string | undefined
   let baseURL = 'https://api.openai.com/v1'
   let model = process.env.AI_AUDIO_MODEL ?? 'whisper-1'
@@ -41,7 +55,7 @@ async function transcribeWithOpenAI(audioPath: string): Promise<TranscriptSegmen
   const client = new OpenAI({ apiKey, baseURL })
 
   const audioStream = fs.createReadStream(audioPath)
-  let response: any
+  let response: unknown
   try {
     response = await client.audio.transcriptions.create({
       model,
@@ -54,7 +68,7 @@ async function transcribeWithOpenAI(audioPath: string): Promise<TranscriptSegmen
   }
 
   // verbose_json returns segments
-  const typed = response as unknown as {
+  const typed = response as {
     segments?: Array<{ start: number; end: number; text: string }>
   }
   return (typed.segments ?? []).map(s => ({
@@ -69,13 +83,17 @@ async function tryLocalWhisper(audioPath: string): Promise<TranscriptSegment[] |
   for (const bin of candidates) {
     try {
       const outDir = path.dirname(audioPath)
-      await execFileAsync(bin, [
-        audioPath,
-        '--output_format', 'json',
-        '--output_dir', outDir,
-        '--model', 'base',
-        '--language', 'en',
-      ])
+      await execFileAsync(
+        bin,
+        [
+          audioPath,
+          '--output_format', 'json',
+          '--output_dir', outDir,
+          '--model', 'base',
+          '--language', 'en',
+        ],
+        { timeout: 180_000, maxBuffer: 10 * 1024 * 1024 }
+      )
       const jsonFile = audioPath.replace(/\.[^.]+$/, '.json')
       if (fs.existsSync(jsonFile)) {
         const data = JSON.parse(fs.readFileSync(jsonFile, 'utf-8'))
@@ -97,7 +115,7 @@ export async function transcribeVideo(
   tempDir: string
 ): Promise<TranscriptSegment[]> {
   fs.mkdirSync(tempDir, { recursive: true })
-  const audioPath = path.join(tempDir, `audio_${Date.now()}.wav`)
+  const audioPath = path.join(tempDir, `audio_${Date.now()}.mp3`)
 
   try {
     await extractAudio(videoPath, audioPath)
@@ -106,10 +124,14 @@ export async function transcribeVideo(
     const localResult = await tryLocalWhisper(audioPath)
     if (localResult && localResult.length > 0) return localResult
 
-    // Fall back to OpenAI Whisper API
+    // Fall back to OpenAI/Groq Whisper API
     return await transcribeWithOpenAI(audioPath)
   } finally {
-    // Cleanup audio file
-    if (fs.existsSync(audioPath)) fs.unlinkSync(audioPath)
+    // Guard cleanup so it never masks an original pipeline error
+    try {
+      if (fs.existsSync(audioPath)) fs.unlinkSync(audioPath)
+    } catch {
+      // non-fatal
+    }
   }
 }

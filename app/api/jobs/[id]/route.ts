@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { jobStore } from '@/lib/store'
 
+export const dynamic = 'force-dynamic'
+
 export async function GET(
   _req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -19,9 +21,8 @@ export async function GET(
     return NextResponse.json({ success: true, data: job })
   } catch (err) {
     console.error('GET /api/jobs/[id] error:', err)
-    const errMsg = err instanceof Error ? err.message : String(err)
     return NextResponse.json(
-      { success: false, error: `Internal server error: ${errMsg}` },
+      { success: false, error: 'Internal server error' },
       { status: 500 }
     )
   }

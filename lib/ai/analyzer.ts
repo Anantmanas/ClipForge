@@ -1,7 +1,8 @@
 import OpenAI from 'openai'
+import { z } from 'zod'
 import { ClipCandidate, ClipScore, TranscriptSegment } from '@/types'
 
-function getClient(): OpenAI {
+function getClient(): { client: OpenAI; baseURL: string } {
   let apiKey = process.env.GEMINI_API_KEY ?? process.env.OPENAI_API_KEY
   let baseURL = process.env.AI_BASE_URL
 
@@ -27,31 +28,39 @@ function getClient(): OpenAI {
   }
 
   if (!apiKey) throw new Error('No AI API key found. Set GEMINI_API_KEY, OPENAI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY in .env')
-  return new OpenAI({
-    apiKey,
-    baseURL: baseURL ?? 'https://api.openai.com/v1',
-  })
+  const resolvedBaseURL = baseURL ?? 'https://api.openai.com/v1'
+  return {
+    client: new OpenAI({
+      apiKey,
+      baseURL: resolvedBaseURL,
+    }),
+    baseURL: resolvedBaseURL,
+  }
 }
 
 function getModel(): string {
   return process.env.AI_MODEL ?? 'gpt-4o-mini'
 }
 
-interface AnalysisResult {
-  clips: Array<{
-    startIndex: number
-    endIndex: number
-    scores: {
-      hook: number
-      emotion: number
-      curiosity: number
-      retention: number
-      humor: number
-      storyPayoff: number
-    }
-    reason: string
-  }>
-}
+const ClipSchema = z.object({
+  startIndex: z.number().int(),
+  endIndex: z.number().int(),
+  scores: z.object({
+    hook: z.number().min(0).max(10).default(0),
+    emotion: z.number().min(0).max(10).default(0),
+    curiosity: z.number().min(0).max(10).default(0),
+    retention: z.number().min(0).max(10).default(0),
+    humor: z.number().min(0).max(10).default(0),
+    storyPayoff: z.number().min(0).max(10).default(0),
+  }),
+  reason: z.string().default(''),
+})
+
+const AnalysisResultSchema = z.object({
+  clips: z.array(ClipSchema).default([]),
+})
+
+type AnalysisResult = z.infer<typeof AnalysisResultSchema>
 
 function buildTranscriptWithTimestamps(segments: TranscriptSegment[]): string {
   return segments
@@ -89,16 +98,21 @@ function adjustClipRange(
   startIndex: number,
   endIndex: number,
   targetDuration: number
-): { startIndex: number; endIndex: number } {
-  let start = startIndex
-  let end = endIndex
+): { startIndex: number; endIndex: number } | null {
+  if (segments.length === 0) return null
+  const maxIdx = segments.length - 1
+  let start = Math.max(0, Math.min(maxIdx, Math.floor(startIndex)))
+  let end = Math.max(0, Math.min(maxIdx, Math.floor(endIndex)))
+  if (start > end) {
+    [start, end] = [end, start]
+  }
 
   const getDuration = (s: number, e: number) => segments[e].end - segments[s].start
 
   // Case 1: Too short -> expand symmetrically
   while (getDuration(start, end) < targetDuration) {
     const canExpandLeft = start > 0
-    const canExpandRight = end < segments.length - 1
+    const canExpandRight = end < maxIdx
 
     if (!canExpandLeft && !canExpandRight) {
       break
@@ -130,6 +144,61 @@ function adjustClipRange(
   return { startIndex: start, endIndex: end }
 }
 
+function extractJsonPayload(raw: string): string {
+  const trimmed = raw.trim()
+  // Prefer a fenced JSON block if the model wrapped the whole response in one
+  const fenceMatch = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i)
+  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed
+  if (candidate.startsWith('{') || candidate.startsWith('[')) {
+    return candidate
+  }
+  const firstBrace = candidate.indexOf('{')
+  const lastBrace = candidate.lastIndexOf('}')
+  if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+    return candidate.slice(firstBrace, lastBrace + 1)
+  }
+  return candidate
+}
+
+async function callGeminiInteractions(
+  apiKey: string,
+  model: string,
+  systemPrompt: string,
+  userPrompt: string
+): Promise<string> {
+  const res = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey,
+    },
+    body: JSON.stringify({
+      model,
+      input: `${systemPrompt}\n\n${userPrompt}`,
+    }),
+  })
+  if (!res.ok) {
+    const body = await res.text().catch(() => '')
+    throw new Error(`HTTP ${res.status}${body ? `: ${body.slice(0, 300)}` : ''}`)
+  }
+  const data = (await res.json()) as {
+    steps?: Array<{
+      type?: string
+      content?: Array<{ type?: string; text?: string }>
+    }>
+    outputs?: Array<{ type?: string; text?: string }>
+  }
+  // Extract model output text from Interactions API response
+  const stepTexts = (data.steps ?? [])
+    .filter((s) => s.type === 'model_output')
+    .flatMap((s) => (s.content ?? []).filter((c) => c.type === 'text' && c.text).map((c) => c.text!))
+  if (stepTexts.length > 0) return stepTexts.join('\n')
+  const outputTexts = (data.outputs ?? [])
+    .filter((o) => o.type === 'text' && o.text)
+    .map((o) => o.text!)
+  return outputTexts.join('\n')
+}
+
 export async function findViralClips(
   segments: TranscriptSegment[],
   targetDuration: number,
@@ -137,7 +206,7 @@ export async function findViralClips(
 ): Promise<ClipCandidate[]> {
   if (segments.length === 0) return []
 
-  const client = getClient()
+  const { client, baseURL } = getClient()
   const transcript = buildTranscriptWithTimestamps(segments)
   const totalDuration = segments[segments.length - 1].end
 
@@ -178,40 +247,99 @@ ${transcript}
 Find the best viral clip moments.`
 
   let raw = ''
-  try {
-    const response = await client.chat.completions.create({
-      model: getModel(),
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-      temperature: 0.3,
-      max_tokens: 2000,
-    })
-    raw = response.choices[0].message.content ?? ''
-  } catch (err) {
-    throw new Error(`AI analysis failed: ${err instanceof Error ? err.message : String(err)}`)
+  const primaryModel = getModel()
+  const fallbackModels = [primaryModel]
+
+  // Add current active fallbacks based on resolved baseURL (not just raw env var)
+  if (baseURL.includes('googleapis')) {
+    if (!fallbackModels.includes('gemini-4-hydrogen')) fallbackModels.push('gemini-4-hydrogen')
+    if (!fallbackModels.includes('gemini-3.8-flash')) fallbackModels.push('gemini-3.8-flash')
+    if (!fallbackModels.includes('gemini-3.5-flash-lite')) fallbackModels.push('gemini-3.5-flash-lite')
   }
 
-  // Parse JSON, stripping any markdown fences and any leading/trailing prose.
-  // Models sometimes wrap output in ```json ... ```, sometimes in ``` ... ```,
-  // and occasionally add a sentence before/after the JSON.
-  let cleaned = raw
-    .replace(/^[\s\S]*?```(?:json)?\s*/i, '')   // drop everything up to & including first fence
-    .replace(/```[\s\S]*$/g, '')                  // drop closing fence & anything after
-    .trim()
-  // If the model returned prose + JSON, try to extract the first {...} block
-  if (!cleaned.startsWith('{') && !cleaned.startsWith('[')) {
-    const firstBrace = cleaned.indexOf('{')
-    const lastBrace = cleaned.lastIndexOf('}')
-    if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
-      cleaned = cleaned.slice(firstBrace, lastBrace + 1)
+  const errors: string[] = []
+  const geminiApiKey = process.env.GEMINI_API_KEY ?? process.env.OPENAI_API_KEY
+
+  // Prefer native Gemini Interactions API when using googleapis (supports AQ.* keys & gemini-4-hydrogen directly)
+  if (baseURL.includes('googleapis') && geminiApiKey) {
+    for (const modelToTry of fallbackModels) {
+      try {
+        console.log(`[analyzer] Analyzing clips via Gemini Interactions API: ${modelToTry}...`)
+        raw = await callGeminiInteractions(geminiApiKey, modelToTry, systemPrompt, userPrompt)
+        if (raw) break
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        errors.push(`interactions/${modelToTry}: ${msg}`)
+        console.warn(`[analyzer] Gemini Interactions ${modelToTry} failed (${msg}). Trying next...`)
+      }
     }
   }
 
-  let parsed: AnalysisResult
+  if (!raw) {
+    for (const modelToTry of fallbackModels) {
+      try {
+        console.log(`[analyzer] Analyzing clips using model: ${modelToTry}...`)
+        const response = await client.chat.completions.create({
+          model: modelToTry,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: 0.3,
+          max_tokens: 4096,
+        })
+        raw = response.choices[0]?.message?.content ?? ''
+        if (raw) break
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        errors.push(`${modelToTry}: ${msg}`)
+        console.warn(`[analyzer] Model ${modelToTry} failed (${msg}). Trying next model...`)
+      }
+    }
+  }
+
+  // If primary provider failed (e.g. 404 or quota) and Groq is available, try active Groq chat models
+  if (!raw && process.env.GROQ_API_KEY && !baseURL.includes('groq')) {
+    const groqClient = new OpenAI({
+      apiKey: process.env.GROQ_API_KEY,
+      baseURL: 'https://api.groq.com/openai/v1',
+    })
+    const groqFallbackModels = [
+      'openai/gpt-oss-120b',
+      'openai/gpt-oss-20b',
+      'llama-3.1-8b-instant',
+    ]
+    for (const groqModel of groqFallbackModels) {
+      try {
+        console.log(`[analyzer] Falling back to Groq (${groqModel})...`)
+        const response = await groqClient.chat.completions.create({
+          model: groqModel,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: 0.3,
+          max_tokens: 4096,
+        })
+        raw = response.choices[0]?.message?.content ?? ''
+        if (raw) break
+      } catch (groqErr) {
+        const msg = groqErr instanceof Error ? groqErr.message : String(groqErr)
+        errors.push(`groq/${groqModel}: ${msg}`)
+        console.error(`[analyzer] Groq fallback ${groqModel} failed:`, msg)
+      }
+    }
+  }
+
+  if (!raw) {
+    throw new Error(`AI analysis failed: ${errors.join(' | ') || 'Empty response'}`)
+  }
+
+  const cleaned = extractJsonPayload(raw)
+
+  let parsedJson: unknown
   try {
-    parsed = JSON.parse(cleaned)
+    parsedJson = JSON.parse(cleaned)
   } catch (err) {
     throw new Error(
       `Failed to parse AI response as JSON (${err instanceof Error ? err.message : String(err)}). ` +
@@ -219,15 +347,20 @@ Find the best viral clip moments.`
     )
   }
 
+  const validated = AnalysisResultSchema.safeParse(parsedJson)
+  if (!validated.success) {
+    throw new Error(
+      `AI response did not match expected schema: ${validated.error.issues.map(i => i.message).join(', ')}`
+    )
+  }
+  const parsed: AnalysisResult = validated.data
+
   const candidates: ClipCandidate[] = []
 
-  for (const clip of parsed.clips ?? []) {
-    let { startIndex, endIndex } = clip
-    if (startIndex === undefined || endIndex === undefined) continue
-
-    const adjusted = adjustClipRange(segments, startIndex, endIndex, targetDuration)
-    startIndex = adjusted.startIndex
-    endIndex = adjusted.endIndex
+  for (const clip of parsed.clips) {
+    const adjusted = adjustClipRange(segments, clip.startIndex, clip.endIndex, targetDuration)
+    if (!adjusted) continue
+    const { startIndex, endIndex } = adjusted
 
     const startSeg = segments[startIndex]
     const endSeg = segments[endIndex]

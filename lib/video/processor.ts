@@ -2,12 +2,14 @@ import { execFile } from 'child_process'
 import { promisify } from 'util'
 import path from 'path'
 import fs from 'fs'
+import os from 'os'
 import { AspectRatio, Quality } from '@/types'
+import { resolveFFmpegPath } from './ffmpeg-bin'
 
 const execFileAsync = promisify(execFile)
 
 function getFFmpegBin(): string {
-  return process.env.FFMPEG_PATH ?? 'ffmpeg'
+  return resolveFFmpegPath()
 }
 
 interface VideoMetadata {
@@ -16,21 +18,56 @@ interface VideoMetadata {
   duration: number
 }
 
+function parseMetadataFromFFmpegStderr(stderr: string): VideoMetadata {
+  // Match e.g. "Video: h264 ..., 1920x1080"
+  const dimMatch = stderr.match(/Video:.*?,\s*(\d{2,5})x(\d{2,5})(?:[,\s]|$)/)
+  // Match e.g. "Duration: 00:05:12.34"
+  const durMatch = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/)
+  const duration = durMatch
+    ? Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3])
+    : 0
+  return {
+    width: dimMatch ? Number(dimMatch[1]) : 1920,
+    height: dimMatch ? Number(dimMatch[2]) : 1080,
+    duration,
+  }
+}
+
 export async function getVideoMetadata(filePath: string): Promise<VideoMetadata> {
   const ffprobeBin = process.env.FFPROBE_PATH ?? 'ffprobe'
-  const { stdout } = await execFileAsync(ffprobeBin, [
-    '-v', 'quiet',
-    '-print_format', 'json',
-    '-show_streams',
-    '-show_format',
-    filePath,
-  ])
-  const data = JSON.parse(stdout)
-  const videoStream = data.streams?.find((s: { codec_type: string }) => s.codec_type === 'video')
-  return {
-    width: videoStream?.width ?? 1920,
-    height: videoStream?.height ?? 1080,
-    duration: parseFloat(data.format?.duration ?? '0'),
+  try {
+    const { stdout } = await execFileAsync(
+      ffprobeBin,
+      [
+        '-v', 'quiet',
+        '-print_format', 'json',
+        '-show_streams',
+        '-show_format',
+        filePath,
+      ],
+      { timeout: 30_000, maxBuffer: 10 * 1024 * 1024 }
+    )
+    const data = JSON.parse(stdout)
+    const videoStream = data.streams?.find((s: { codec_type: string }) => s.codec_type === 'video')
+    return {
+      width: videoStream?.width ?? 1920,
+      height: videoStream?.height ?? 1080,
+      duration: parseFloat(data.format?.duration ?? '0'),
+    }
+  } catch {
+    // Fallback when ffprobe is unavailable (e.g. only @ffmpeg-installer/ffmpeg is present)
+    const ffmpeg = getFFmpegBin()
+    try {
+      const { stderr } = await execFileAsync(ffmpeg, ['-i', filePath], {
+        timeout: 30_000,
+        maxBuffer: 10 * 1024 * 1024,
+      })
+      return parseMetadataFromFFmpegStderr(stderr)
+    } catch (err) {
+      const stderr = (err as { stderr?: string })?.stderr ?? ''
+      if (stderr) return parseMetadataFromFFmpegStderr(stderr)
+      return { width: 1920, height: 1080, duration: 0 }
+    }
   }
 }
 
@@ -90,15 +127,32 @@ interface Caption {
   text: string
 }
 
-function buildCaptionFilter(captions: Caption[], videoHeight: number): string {
-  // Build drawtext filters for each caption segment
-  const filters = captions.map((cap) => {
-    const escapedText = cap.text
-      .replace(/\\/g, '\\\\')
-      .replace(/'/g, "'\\''")
-    const y = Math.round(videoHeight * 0.8)
+function escapeFFmpegPath(filePath: string): string {
+  return path
+    .resolve(filePath)
+    .replace(/\\/g, '/')
+    .replace(/:/g, '\\:')
+    .replace(/'/g, "'\\''")
+}
+
+function buildCaptionFilter(
+  captions: Caption[],
+  videoHeight: number,
+  workDir: string
+): string {
+  const fontOption = process.env.FONT_FILE
+    ? `fontfile='${escapeFFmpegPath(process.env.FONT_FILE)}':`
+    : ''
+  const y = Math.round(videoHeight * 0.8)
+
+  // Write each caption to a text file with expansion=none so :, %, ', ;, and newlines never break FFmpeg
+  const filters = captions.map((cap, idx) => {
+    const textPath = path.join(workDir, `cap_${idx}.txt`)
+    fs.writeFileSync(textPath, cap.text.replace(/\r?\n/g, ' '), 'utf-8')
     return (
-      `drawtext=text='${escapedText}':` +
+      `drawtext=${fontOption}` +
+      `textfile='${escapeFFmpegPath(textPath)}':` +
+      `expansion=none:` +
       `fontsize=42:fontcolor=white:` +
       `borderw=3:bordercolor=black@0.8:` +
       `x=(w-text_w)/2:y=${y}:` +
@@ -125,46 +179,59 @@ export async function renderClip(params: {
   const scaleFilter = buildScaleFilter(quality, aspectRatio)
 
   const filterParts = [cropFilter, scaleFilter]
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clipforge-render-'))
 
-  if (captions && captions.length > 0) {
-    // Adjust caption times relative to clip start
-    const relativeCaptions = captions
-      .filter(c => c.start >= startTime && c.end <= endTime)
-      .map(c => ({
-        start: c.start - startTime,
-        end: c.end - startTime,
-        text: c.text,
-      }))
+  try {
+    if (captions && captions.length > 0) {
+      // Adjust caption times relative to clip start
+      const relativeCaptions = captions
+        .filter(c => c.start >= startTime && c.end <= endTime)
+        .map(c => ({
+          start: c.start - startTime,
+          end: c.end - startTime,
+          text: c.text,
+        }))
 
-    if (relativeCaptions.length > 0) {
-      const [targetW, targetH] = aspectRatio.split(':').map(Number)
-      const longEdge = quality === '1080p' ? 1920 : 1280
-      const targetAspect = targetW / targetH
-      const outputHeight = targetAspect >= 1 ? Math.round(longEdge / targetAspect) : longEdge
-      const outputWidth = targetAspect >= 1 ? longEdge : Math.round(longEdge * targetAspect)
-      filterParts.push(buildCaptionFilter(relativeCaptions, outputHeight))
-      void outputWidth // used implicitly
+      if (relativeCaptions.length > 0) {
+        const [targetW, targetH] = aspectRatio.split(':').map(Number)
+        const longEdge = quality === '1080p' ? 1920 : 1280
+        const targetAspect = targetW / targetH
+        const outputHeight = targetAspect >= 1 ? Math.round(longEdge / targetAspect) : longEdge
+        filterParts.push(buildCaptionFilter(relativeCaptions, outputHeight, workDir))
+      }
+    }
+
+    const vf = filterParts.join(',')
+    const filterScriptPath = path.join(workDir, 'filter.txt')
+    fs.writeFileSync(filterScriptPath, vf, 'utf-8')
+
+    const duration = endTime - startTime
+    const ffmpeg = getFFmpegBin()
+    await execFileAsync(
+      ffmpeg,
+      [
+        '-ss', String(startTime),
+        '-i', inputPath,
+        '-t', String(duration),
+        '-filter_script:v', filterScriptPath,
+        '-c:v', 'libx264',
+        '-preset', quality === '1080p' ? 'medium' : 'fast',
+        '-crf', quality === '1080p' ? '18' : '20',
+        '-c:a', 'aac',
+        '-b:a', '128k',
+        '-movflags', '+faststart',
+        '-y',
+        outputPath,
+      ],
+      { timeout: 180_000, maxBuffer: 20 * 1024 * 1024 }
+    )
+  } finally {
+    try {
+      fs.rmSync(workDir, { recursive: true, force: true })
+    } catch {
+      // non-fatal cleanup
     }
   }
-
-  const vf = filterParts.join(',')
-  const duration = endTime - startTime
-
-  const ffmpeg = getFFmpegBin()
-  await execFileAsync(ffmpeg, [
-    '-ss', String(startTime),
-    '-i', inputPath,
-    '-t', String(duration),
-    '-vf', vf,
-    '-c:v', 'libx264',
-    '-preset', quality === '1080p' ? 'medium' : 'fast',
-    '-crf', quality === '1080p' ? '18' : '20',
-    '-c:a', 'aac',
-    '-b:a', '128k',
-    '-movflags', '+faststart',
-    '-y',
-    outputPath,
-  ])
 }
 
 export async function generateThumbnail(
@@ -173,12 +240,16 @@ export async function generateThumbnail(
   timestamp: number
 ): Promise<void> {
   const ffmpeg = getFFmpegBin()
-  await execFileAsync(ffmpeg, [
-    '-ss', String(timestamp),
-    '-i', videoPath,
-    '-vframes', '1',
-    '-q:v', '2',
-    '-y',
-    outputPath,
-  ])
+  await execFileAsync(
+    ffmpeg,
+    [
+      '-ss', String(timestamp),
+      '-i', videoPath,
+      '-vframes', '1',
+      '-q:v', '2',
+      '-y',
+      outputPath,
+    ],
+    { timeout: 30_000, maxBuffer: 10 * 1024 * 1024 }
+  )
 }

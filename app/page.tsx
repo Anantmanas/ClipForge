@@ -230,13 +230,15 @@ function ClipCard({ clip, rank }: { clip: ClipCandidate; rank: number }) {
 }
 
 // ─── Toggle ───────────────────────────────────────────────────────────────────
-function Toggle({ checked, onChange, label, description }: { checked: boolean; onChange: (v: boolean) => void; label: string; description?: string }) {
+function Toggle({ checked, onChange, label, description, disabled }: { checked: boolean; onChange: (v: boolean) => void; label: string; description?: string; disabled?: boolean }) {
   return (
     <button
-      onClick={() => onChange(!checked)}
+      onClick={() => !disabled && onChange(!checked)}
+      disabled={disabled}
       style={{
         display: 'flex', alignItems: 'flex-start', gap: '12px',
-        background: 'none', border: 'none', cursor: 'pointer', textAlign: 'left', padding: 0,
+        background: 'none', border: 'none', cursor: disabled ? 'not-allowed' : 'pointer', textAlign: 'left', padding: 0,
+        opacity: disabled ? 0.5 : 1,
       }}
     >
       <div style={{
@@ -306,7 +308,7 @@ export default function Home() {
   const [quality, setQuality] = useState<Quality>('720p')
   const [clipDuration, setClipDuration] = useState(30)
   const [addCaptions, setAddCaptions] = useState(true)
-  const [addBroll, setAddBroll] = useState(false)
+  const addBroll = false
   const [numClips, setNumClips] = useState(1)
 
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
@@ -321,11 +323,51 @@ export default function Home() {
 
   const startPolling = useCallback((jobId: string) => {
     stopPolling()
+    let consecutiveErrors = 0
     pollRef.current = setInterval(async () => {
       try {
         const res = await fetch(`/api/jobs/${jobId}`)
-        if (!res.ok) return
+        if (!res.ok) {
+          consecutiveErrors++
+          if (res.status === 404 || consecutiveErrors >= 5) {
+            stopPolling()
+            setJob(prev =>
+              prev
+                ? {
+                    ...prev,
+                    status: 'error',
+                    progress: 0,
+                    message: 'Failed to retrieve job status',
+                    error: res.status === 404
+                      ? 'Job was not found on the server (it may have expired or restarted).'
+                      : `Lost connection to server (HTTP ${res.status}).`,
+                  }
+                : prev
+            )
+          }
+          return
+        }
+        const contentType = res.headers.get('content-type') ?? ''
+        if (!contentType.includes('application/json')) {
+          consecutiveErrors++
+          if (consecutiveErrors >= 5) {
+            stopPolling()
+            setJob(prev =>
+              prev
+                ? {
+                    ...prev,
+                    status: 'error',
+                    progress: 0,
+                    message: 'Failed to retrieve job status',
+                    error: 'Server returned an unexpected non-JSON response.',
+                  }
+                : prev
+            )
+          }
+          return
+        }
         const data = await res.json()
+        consecutiveErrors = 0
         if (data.success) {
           setJob(data.data)
           if (data.data.status === 'done' || data.data.status === 'error') {
@@ -333,7 +375,21 @@ export default function Home() {
           }
         }
       } catch {
-        // network error — keep polling
+        consecutiveErrors++
+        if (consecutiveErrors >= 5) {
+          stopPolling()
+          setJob(prev =>
+            prev
+              ? {
+                  ...prev,
+                  status: 'error',
+                  progress: 0,
+                  message: 'Connection lost',
+                  error: 'Unable to reach the server while checking job status.',
+                }
+              : prev
+          )
+        }
       }
     }, 1500)
   }, [stopPolling])
@@ -367,9 +423,14 @@ export default function Home() {
           numClips,
         }),
       })
+      const contentType = res.headers.get('content-type') ?? ''
+      if (!contentType.includes('application/json')) {
+        setUrlError(`Server error (HTTP ${res.status}) — please try again`)
+        return
+      }
       const data = await res.json()
-      if (!data.success) {
-        setUrlError(data.error ?? 'Failed to start job')
+      if (!res.ok || !data.success) {
+        setUrlError(data.error ?? `Failed to start job (HTTP ${res.status})`)
         return
       }
       setJob(data.data)
@@ -568,9 +629,10 @@ export default function Home() {
               />
               <Toggle
                 checked={addBroll}
-                onChange={setAddBroll}
+                onChange={() => {}}
+                disabled
                 label="AI B-Roll"
-                description="Insert context cutaways (beta)"
+                description="Coming soon — not yet implemented"
               />
             </div>
           </div>
