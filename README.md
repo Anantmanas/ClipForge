@@ -92,24 +92,28 @@ docker compose up
 ## 🔑 Environment Setup
 
 ```dotenv
-# Clip Scoring — OpenRouter (free)
-OPENROUTER_API_KEY=sk-or-v1-...
-AI_MODEL=google/gemini-2.0-flash-exp:free
-AI_BASE_URL=https://openrouter.ai/api/v1
+# Clip Scoring — Gemini (or OpenRouter / OpenAI)
+GEMINI_API_KEY=your-gemini-key
+AI_MODEL=gemini-4-hydrogen
+AI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
 
 # Transcription — Groq Whisper (free)
 GROQ_API_KEY=gsk_...
 
-# Storage
-OUTPUT_DIR=./public/outputs
+# Storage & Queue (optional defaults)
+OUTPUT_DIR=./outputs
 TEMP_DIR=./tmp
-INLINE_WORKER=true
+MAX_CONCURRENT_JOBS=1
+JOB_TTL_MS=7200000
 ```
 
 | Key | Where to get | Cost |
 |-----|-------------|------|
+| `GEMINI_API_KEY` | [aistudio.google.com](https://aistudio.google.com) | Free tier |
 | `OPENROUTER_API_KEY` | [openrouter.ai/keys](https://openrouter.ai/keys) | Free tier |
 | `GROQ_API_KEY` | [console.groq.com](https://console.groq.com) | Free tier |
+
+> No Redis, database, or external queue service required. Job state and rendered MP4 clips live in memory/disk inside a single process and auto-expire after `JOB_TTL_MS` (default 2 hours).
 
 ---
 
@@ -217,8 +221,8 @@ const weights = {
 | AI Scoring | OpenRouter → Gemini 2.0 Flash |
 | Transcription | Groq → Whisper Large v3 Turbo |
 | Video | FFmpeg + yt-dlp |
-| Queue | In-memory (BullMQ + Redis optional) |
-| Deploy | Docker / Vercel / Railway |
+| Queue | In-memory FIFO (`MAX_CONCURRENT_JOBS`, default 1) |
+| Deploy | Single Docker container (Railway / Render / Fly.io / VPS) |
 
 ---
 

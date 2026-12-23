@@ -1,14 +1,12 @@
-import { NextRequest, NextResponse, after } from 'next/server'
+import { NextRequest, NextResponse } from 'next/server'
 import { v4 as uuidv4 } from 'uuid'
 import { z } from 'zod'
 import { jobStore } from '@/lib/store'
-import { getVideoQueue, initWorker } from '@/lib/queue'
-import { runPipeline } from '@/lib/pipeline'
+import { enqueueJob } from '@/lib/queue'
 import { isValidYouTubeUrl } from '@/lib/utils'
 import { JobState } from '@/types'
 
 export const dynamic = 'force-dynamic'
-export const maxDuration = 60
 
 const CreateJobSchema = z.object({
   url: z.string().url(),
@@ -80,35 +78,14 @@ export async function POST(req: NextRequest) {
 
     await jobStore.set(id, state)
 
-    const videoQueue = getVideoQueue()
-    let enqueued = false
-
-    if (videoQueue) {
-      let timeoutId: ReturnType<typeof setTimeout> | undefined
-      try {
-        await Promise.race([
-          videoQueue.add('process', { id, options }),
-          new Promise<never>((_, reject) => {
-            timeoutId = setTimeout(() => reject(new Error('Queue enqueue timed out')), 5000)
-            timeoutId.unref?.()
-          }),
-        ])
-        enqueued = true
-        if (process.env.INLINE_WORKER === 'true') {
-          initWorker()
-        }
-      } catch (queueErr) {
-        console.error('[jobs] Queue enqueue failed, falling back to inline run:', queueErr)
-      } finally {
-        if (timeoutId) clearTimeout(timeoutId)
-      }
-    }
-
-    if (!enqueued) {
-      // Use Next.js after() so serverless runtimes don't freeze before starting the pipeline
-      after(async () => {
-        await runPipeline(id, options)
-      })
+    const { position } = enqueueJob(id, options)
+    if (position > 0) {
+      const queuedMsg =
+        position === 1
+          ? 'Waiting for current job to finish…'
+          : `Queued (#${position} in line)…`
+      const updated = await jobStore.update(id, { message: queuedMsg })
+      return NextResponse.json({ success: true, data: updated ?? state }, { status: 201 })
     }
 
     return NextResponse.json({ success: true, data: state }, { status: 201 })

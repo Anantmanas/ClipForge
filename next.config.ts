@@ -8,8 +8,6 @@ const nextConfig: NextConfig = {
     'fluent-ffmpeg',
     '@ffmpeg-installer/ffmpeg',
     'openai',
-    'bullmq',
-    'ioredis',
   ],
 }
 

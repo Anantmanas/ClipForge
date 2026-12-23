@@ -33,7 +33,7 @@ RUN groupadd --system --gid 1001 nodejs \
     && useradd --system --uid 1001 nextjs
 
 # Create required directories
-RUN mkdir -p /app/public/outputs /app/tmp \
+RUN mkdir -p /app/outputs /app/tmp \
     && chown -R nextjs:nodejs /app
 
 WORKDIR /app
@@ -47,5 +47,8 @@ USER nextjs
 EXPOSE 3000
 ENV PORT=3000
 ENV HOSTNAME="0.0.0.0"
+ENV OUTPUT_DIR=/app/outputs
+ENV TEMP_DIR=/app/tmp
+ENV MAX_CONCURRENT_JOBS=1
 
 CMD ["node", "server.js"]

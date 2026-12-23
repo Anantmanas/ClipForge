@@ -4,4 +4,5 @@ tmp
 *.mp4
 .env
 .DS_Store
+outputs
 public/outputs

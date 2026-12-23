@@ -1,34 +1,12 @@
 import path from 'path'
-import os from 'os'
 import fs from 'fs'
 import { JobOptions, JobState } from '@/types'
 import { jobStore } from './store'
+import { getOutputDir, getTempDir } from './paths'
 import { downloadVideo } from './video/downloader'
 import { transcribeVideo } from './video/transcriber'
 import { findViralClips, generateCaptions } from './ai/analyzer'
 import { renderClip } from './video/processor'
-
-function tempDir(): string {
-  const d = process.env.TEMP_DIR
-    ? path.resolve(process.env.TEMP_DIR)
-    : process.env.VERCEL
-      ? path.join(os.tmpdir(), 'clipforge')
-      : path.join(process.cwd(), 'tmp')
-  fs.mkdirSync(d, { recursive: true })
-  return d
-}
-
-function outputDir(): { dir: string; urlPrefix: string } {
-  const publicOutputs = path.join(process.cwd(), 'public', 'outputs')
-  const d = process.env.OUTPUT_DIR
-    ? path.resolve(process.env.OUTPUT_DIR)
-    : process.env.VERCEL
-      ? path.join(os.tmpdir(), 'clipforge-outputs')
-      : publicOutputs
-  fs.mkdirSync(d, { recursive: true })
-  const urlPrefix = d === publicOutputs ? '/outputs' : '/api/outputs'
-  return { dir: d, urlPrefix }
-}
 
 async function progress(jobId: string, status: JobState['status'], pct: number, msg: string) {
   await jobStore.update(jobId, { status, progress: pct, message: msg })
@@ -36,8 +14,9 @@ async function progress(jobId: string, status: JobState['status'], pct: number, 
 }
 
 export async function runPipeline(jobId: string, options: JobOptions): Promise<void> {
-  const tmp = path.join(tempDir(), jobId)
+  const tmp = path.join(getTempDir(), jobId)
   fs.mkdirSync(tmp, { recursive: true })
+  const renderedPaths: string[] = []
 
   try {
     if (options.addBroll) {
@@ -70,7 +49,7 @@ export async function runPipeline(jobId: string, options: JobOptions): Promise<v
 
     // 4. Captions + Render requested number of clips (options.numClips)
     const numToRender = Math.min(options.numClips ?? 1, candidates.length)
-    const { dir: outDir, urlPrefix } = outputDir()
+    const outDir = getOutputDir()
 
     for (let i = 0; i < numToRender; i++) {
       const clip = candidates[i]
@@ -97,8 +76,9 @@ export async function runPipeline(jobId: string, options: JobOptions): Promise<v
         captions: options.addCaptions ? captions : undefined,
       })
 
+      renderedPaths.push(clipOutputPath)
       clip.outputPath = clipOutputPath
-      clip.outputUrl = `${urlPrefix}/${clipOutFile}`
+      clip.outputUrl = `/api/outputs/${clipOutFile}`
     }
 
     // Atomically write final clip metadata together with 'done' status
@@ -117,6 +97,13 @@ export async function runPipeline(jobId: string, options: JobOptions): Promise<v
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
     console.error(`[${jobId}] Pipeline error:`, message)
+    for (const filePath of renderedPaths) {
+      try {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath)
+      } catch {
+        // Non-fatal cleanup
+      }
+    }
     await jobStore.update(jobId, {
       status: 'error',
       progress: 0,
