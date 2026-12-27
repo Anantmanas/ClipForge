@@ -152,15 +152,24 @@ export async function downloadVideo(
   const cookiesArgs = cookies ? ['--cookies', cookies.path] : []
   const proxy = process.env.YTDLP_PROXY?.trim()
   const proxyArgs = proxy ? ['--proxy', proxy] : []
-  const potUrl = process.env.YTDLP_POT_URL?.trim()
+  const potUrl = process.env.YTDLP_POT_URL?.trim().replace(/\/+$/, '')
   const potArgs = potUrl ? ['--extractor-args', `youtubepot-bgutilhttp:base_url=${potUrl}`] : []
 
   // Prefer Deno (yt-dlp default); explicitly enable Node.js when Deno is unavailable.
   const hasDeno = await hasBinary('deno')
   const jsRuntimeArgs = hasDeno ? [] : ['--js-runtimes', 'node']
 
+  let potStatus = 'none'
+  if (potUrl) {
+    try {
+      potStatus = `set (${new URL(potUrl).origin})`
+    } catch {
+      potStatus = 'set (invalid-url)'
+    }
+  }
+
   console.log(
-    `[downloader] yt-dlp ready | js=${hasDeno ? 'deno' : 'node'} | cookies=${cookies?.source ?? 'none'} | proxy=${proxy ? 'set' : 'none'} | pot=${potUrl ? 'set' : 'none'}`
+    `[downloader] yt-dlp ready | js=${hasDeno ? 'deno' : 'node'} | cookies=${cookies?.source ?? 'none'} | proxy=${proxy ? 'set' : 'none'} | pot=${potStatus}`
   )
 
   const configuredClients = process.env.YTDLP_PLAYER_CLIENTS

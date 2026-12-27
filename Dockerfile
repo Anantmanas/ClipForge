@@ -13,9 +13,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# Keep yt-dlp[default] updated on build (pass --build-arg YTDLP_CACHEBUST=<ts> to force refresh)
+# Keep yt-dlp[default] + bgutil PO token plugin updated on build
 ARG YTDLP_CACHEBUST=1
-RUN pip3 install --no-cache-dir -U "yt-dlp[default]" --break-system-packages
+RUN pip3 install --no-cache-dir -U "yt-dlp[default]" bgutil-ytdlp-pot-provider --break-system-packages
 
 WORKDIR /app
 
