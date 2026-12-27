@@ -1,12 +1,16 @@
 FROM node:22-slim AS base
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
+# Copy Deno binary (default JS runtime required by yt-dlp for YouTube EJS challenges)
+COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+
+# Install system dependencies + latest yt-dlp with [default] EJS challenge scripts
+RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     python3 \
     python3-pip \
     curl \
-    && pip3 install yt-dlp --break-system-packages \
+    ca-certificates \
+    && pip3 install --no-cache-dir -U "yt-dlp[default]" --break-system-packages \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
@@ -50,5 +54,6 @@ ENV HOSTNAME="0.0.0.0"
 ENV OUTPUT_DIR=/app/outputs
 ENV TEMP_DIR=/app/tmp
 ENV MAX_CONCURRENT_JOBS=1
+ENV XDG_CACHE_HOME=/tmp/.cache
 
 CMD ["node", "server.js"]

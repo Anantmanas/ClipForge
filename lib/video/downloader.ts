@@ -53,18 +53,24 @@ async function findYtDlp(): Promise<YtDlpCommand> {
   )
 }
 
-function resolveCookiesFile(tempDir: string): { path: string; cleanup: boolean } | null {
+function resolveCookiesFile(tempDir: string): { path: string; cleanup: boolean; source: string } | null {
   const explicitPath = process.env.YTDLP_COOKIES_FILE?.trim()
-  if (explicitPath && fs.existsSync(explicitPath)) {
-    return { path: explicitPath, cleanup: false }
+  if (explicitPath) {
+    if (fs.existsSync(explicitPath)) {
+      return { path: explicitPath, cleanup: false, source: 'YTDLP_COOKIES_FILE' }
+    }
+    console.warn(`[downloader] YTDLP_COOKIES_FILE is set but file does not exist: ${explicitPath}`)
   }
 
   const b64 = process.env.YTDLP_COOKIES_B64?.trim()
   if (b64) {
     const decoded = Buffer.from(b64, 'base64').toString('utf-8')
+    if (!decoded.includes('youtube.com') && !decoded.includes('Netscape')) {
+      console.warn('[downloader] YTDLP_COOKIES_B64 decoded cleanly, but does not look like a Netscape YouTube cookies.txt file.')
+    }
     const cookiesPath = path.join(tempDir, 'yt-cookies.txt')
     fs.writeFileSync(cookiesPath, decoded, { encoding: 'utf-8', mode: 0o600 })
-    return { path: cookiesPath, cleanup: true }
+    return { path: cookiesPath, cleanup: true, source: 'YTDLP_COOKIES_B64' }
   }
 
   const raw = process.env.YTDLP_COOKIES?.trim()
@@ -72,10 +78,32 @@ function resolveCookiesFile(tempDir: string): { path: string; cleanup: boolean }
     const normalized = raw.includes('\\n') && !raw.includes('\n') ? raw.replace(/\\n/g, '\n') : raw
     const cookiesPath = path.join(tempDir, 'yt-cookies.txt')
     fs.writeFileSync(cookiesPath, normalized, { encoding: 'utf-8', mode: 0o600 })
-    return { path: cookiesPath, cleanup: true }
+    return { path: cookiesPath, cleanup: true, source: 'YTDLP_COOKIES' }
   }
 
   return null
+}
+
+async function hasBinary(bin: string): Promise<boolean> {
+  try {
+    await execFileAsync(bin, ['--version'], { timeout: 5_000 })
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isRetryableYouTubeError(msg: string): boolean {
+  const lower = msg.toLowerCase()
+  return (
+    lower.includes('sign in to confirm') ||
+    lower.includes('not a bot') ||
+    lower.includes('requested format is not available') ||
+    lower.includes('403') ||
+    lower.includes('failed to extract') ||
+    lower.includes('no supported javascript runtime') ||
+    lower.includes('unknown option')
+  )
 }
 
 export async function downloadVideo(
@@ -93,43 +121,86 @@ export async function downloadVideo(
   const cookiesArgs = cookies ? ['--cookies', cookies.path] : []
   const proxy = process.env.YTDLP_PROXY?.trim()
   const proxyArgs = proxy ? ['--proxy', proxy] : []
+  const potUrl = process.env.YTDLP_POT_URL?.trim()
+  const potArgs = potUrl ? ['--extractor-args', `youtubepot-bgutilhttp:base_url=${potUrl}`] : []
 
-  // Single invocation: write metadata JSON alongside video download.
-  // Use yt-dlp's default player client (avoid hardcoding android,web which causes "Requested format is not available").
+  // Prefer Deno (yt-dlp default); explicitly enable Node.js when Deno is unavailable.
+  const hasDeno = await hasBinary('deno')
+  const jsRuntimeArgs = hasDeno ? [] : ['--js-runtimes', 'node']
+
+  console.log(
+    `[downloader] yt-dlp ready | js=${hasDeno ? 'deno' : 'node'} | cookies=${cookies?.source ?? 'none'} | proxy=${proxy ? 'set' : 'none'} | pot=${potUrl ? 'set' : 'none'}`
+  )
+
+  const attempts: Array<{ label: string; extraArgs: string[] }> = [
+    { label: 'default', extraArgs: jsRuntimeArgs },
+    { label: 'mweb', extraArgs: [...jsRuntimeArgs, '--extractor-args', 'youtube:player-client=mweb'] },
+    { label: 'tv', extraArgs: [...jsRuntimeArgs, '--extractor-args', 'youtube:player-client=tv'] },
+    { label: 'legacy-no-js-flag', extraArgs: [] },
+  ]
+
+  let lastError = ''
+  let succeeded = false
+
   try {
-    await execFileAsync(
-      ytdlp.bin,
-      [
-        ...ytdlp.prefixArgs,
-        ...ffmpegArgs,
-        ...cookiesArgs,
-        ...proxyArgs,
-        '-f',
-        `bv*[height<=${maxHeight}]+ba/b[height<=${maxHeight}]/bv*+ba/b`,
-        '-S',
-        'ext:mp4:m4a',
-        '--merge-output-format',
-        'mp4',
-        '--write-info-json',
-        '--no-progress',
-        '-o',
-        outputTemplate,
-        '--no-playlist',
-        '--no-warnings',
-        '--',
-        url,
-      ],
-      {
-        maxBuffer: 20 * 1024 * 1024,
-        timeout: 300_000,
+    for (const attempt of attempts) {
+      // Only run the legacy no-flag fallback when an older yt-dlp rejects --js-runtimes
+      if (attempt.label === 'legacy-no-js-flag' && (jsRuntimeArgs.length === 0 || !lastError.toLowerCase().includes('unknown option'))) {
+        continue
       }
-    )
-  } catch (err) {
-    const execErr = err as { killed?: boolean; stderr?: string; message?: string }
-    if (execErr.killed) {
-      throw new Error('Video download timed out after 5 minutes. Try a shorter video or 720p quality.')
+
+      try {
+        console.log(`[downloader] Trying yt-dlp strategy: ${attempt.label}`)
+        await execFileAsync(
+          ytdlp.bin,
+          [
+            ...ytdlp.prefixArgs,
+            ...ffmpegArgs,
+            ...cookiesArgs,
+            ...proxyArgs,
+            ...potArgs,
+            ...attempt.extraArgs,
+            '-f',
+            `bv*[height<=${maxHeight}]+ba/b[height<=${maxHeight}]/bv*+ba/b`,
+            '-S',
+            'ext:mp4:m4a',
+            '--merge-output-format',
+            'mp4',
+            '--write-info-json',
+            '--no-progress',
+            '-o',
+            outputTemplate,
+            '--no-playlist',
+            '--no-warnings',
+            '--',
+            url,
+          ],
+          {
+            maxBuffer: 20 * 1024 * 1024,
+            timeout: 300_000,
+          }
+        )
+        succeeded = true
+        break
+      } catch (err) {
+        const execErr = err as { killed?: boolean; stderr?: string; message?: string }
+        if (execErr.killed) {
+          throw new Error('Video download timed out after 5 minutes. Try a shorter video or 720p quality.')
+        }
+        lastError = execErr.stderr?.trim() || execErr.message || String(err)
+        console.warn(`[downloader] Strategy "${attempt.label}" failed: ${lastError.slice(0, 240)}`)
+        if (!isRetryableYouTubeError(lastError)) {
+          break
+        }
+      }
     }
-    throw new Error(execErr.stderr?.trim() || execErr.message || String(err))
+
+    if (!succeeded) {
+      const hint = !cookies && /not a bot|sign in to confirm/i.test(lastError)
+        ? '\n\nFix on Railway: set YTDLP_COOKIES_B64 (base64-encoded Netscape cookies.txt from a secondary Google account) or YTDLP_PROXY in Service → Variables and redeploy.'
+        : ''
+      throw new Error(`${lastError}${hint}`)
+    }
   } finally {
     if (cookies?.cleanup) {
       try {
