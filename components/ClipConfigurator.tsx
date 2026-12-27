@@ -261,7 +261,7 @@ export function ClipConfigurator({
         <h2 className="font-mono text-[11px] uppercase tracking-[0.14em] text-text-subtle">
           Clip settings
         </h2>
-        <span className="font-mono text-[10px] text-text-subtle">
+        <span className="hidden font-mono text-[10px] text-text-subtle sm:inline">
           Hover frame to scrub timecode
         </span>
       </div>

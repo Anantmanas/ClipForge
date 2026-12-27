@@ -26,6 +26,41 @@ function isAuthorized(req: NextRequest): boolean {
   return authHeader === `Bearer ${secret}` || apiKeyHeader === secret
 }
 
+export async function GET(req: NextRequest) {
+  if (!isAuthorized(req)) {
+    return NextResponse.json(
+      { success: false, error: 'Unauthorized' },
+      { status: 401 }
+    )
+  }
+
+  try {
+    const jobs = (await jobStore.all())
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 10)
+      .map((j) => ({
+        id: j.id,
+        status: j.status,
+        progress: j.progress,
+        message: j.message,
+        videoTitle: j.videoTitle,
+        url: j.options.url,
+        aspectRatio: j.options.aspectRatio,
+        quality: j.options.quality,
+        createdAt: j.createdAt,
+        updatedAt: j.updatedAt,
+      }))
+
+    return NextResponse.json({ success: true, data: jobs })
+  } catch (err) {
+    console.error('GET /api/jobs error:', err)
+    return NextResponse.json(
+      { success: false, error: 'Internal server error' },
+      { status: 500 }
+    )
+  }
+}
+
 export async function POST(req: NextRequest) {
   if (!isAuthorized(req)) {
     return NextResponse.json(

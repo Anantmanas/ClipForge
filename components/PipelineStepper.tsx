@@ -73,7 +73,7 @@ export function PipelineStepper({ job, onCancel }: PipelineStepperProps) {
       {/* Stepper + Progress */}
       <div className="space-y-6 px-4 py-5 sm:px-7 sm:py-7">
         {/* Mobile/Tablet compact grid */}
-        <div className="grid grid-cols-3 gap-2 md:hidden">
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:hidden">
           {STEPS.map((step, i) => {
             const done = currentIdx > -1 && i < currentIdx
             const active = i === currentIdx

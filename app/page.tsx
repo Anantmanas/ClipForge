@@ -30,6 +30,28 @@ const FEATURES = [
   },
 ]
 
+const ACTIVE_JOB_STORAGE_KEY = 'clipforge:activeJobId'
+
+function persistJobId(id: string | null): void {
+  if (typeof window === 'undefined') return
+  try {
+    if (id) {
+      window.localStorage.setItem(ACTIVE_JOB_STORAGE_KEY, id)
+    } else {
+      window.localStorage.removeItem(ACTIVE_JOB_STORAGE_KEY)
+    }
+    const nextUrl = new URL(window.location.href)
+    if (id) {
+      nextUrl.searchParams.set('job', id)
+    } else {
+      nextUrl.searchParams.delete('job')
+    }
+    window.history.replaceState(null, '', nextUrl.pathname + nextUrl.search + nextUrl.hash)
+  } catch {
+    // Non-fatal in private browsing or restricted contexts
+  }
+}
+
 export default function Home() {
   const [url, setUrl] = useState('')
   const [urlError, setUrlError] = useState('')
@@ -176,7 +198,58 @@ export default function Home() {
     [stopPolling, fetchHealth, notify]
   )
 
+  const loadJobById = useCallback(
+    async (jobId: string, opts?: { silentIfMissing?: boolean }) => {
+      try {
+        const res = await fetch(`/api/jobs/${jobId}`, { cache: 'no-store' })
+        if (!res.ok) {
+          if (res.status === 404) {
+            persistJobId(null)
+            if (!opts?.silentIfMissing) {
+              notify('That job has expired or restarted')
+            }
+          }
+          return
+        }
+        const data = await res.json()
+        if (data.success && data.data) {
+          const loaded: JobState = data.data
+          persistJobId(loaded.id)
+          runViewTransition(() => setJob(loaded))
+          if (loaded.status !== 'done' && loaded.status !== 'error') {
+            startPolling(loaded.id)
+          } else {
+            stopPolling()
+          }
+          void fetchHealth()
+        }
+      } catch {
+        if (!opts?.silentIfMissing) {
+          notify('Could not load that job')
+        }
+      }
+    },
+    [startPolling, stopPolling, fetchHealth, notify]
+  )
+
   useEffect(() => () => stopPolling(), [stopPolling])
+
+  // Auto-restore active or recent job after page reload
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
+    const fromUrl = params.get('job')?.trim()
+    let fromStorage: string | null = null
+    try {
+      fromStorage = window.localStorage.getItem(ACTIVE_JOB_STORAGE_KEY)?.trim() ?? null
+    } catch {
+      fromStorage = null
+    }
+    const candidateId = fromUrl || fromStorage
+    if (candidateId) {
+      void loadJobById(candidateId, { silentIfMissing: true })
+    }
+  }, [loadJobById])
 
   const handleSubmit = useCallback(async () => {
     setUrlError('')
@@ -217,6 +290,7 @@ export default function Home() {
         setUrlError(data.error ?? `Failed to start job (HTTP ${res.status}).`)
         return
       }
+      persistJobId(data.data.id)
       runViewTransition(() => setJob(data.data))
       startPolling(data.data.id)
       void fetchHealth()
@@ -230,6 +304,7 @@ export default function Home() {
 
   const handleReset = useCallback(() => {
     stopPolling()
+    persistJobId(null)
     runViewTransition(() => {
       setJob(null)
       setUrl('')
@@ -258,7 +333,13 @@ export default function Home() {
 
   return (
     <div className="flex min-h-screen flex-col">
-      <Header health={health} showReset={Boolean(job)} onReset={handleReset} />
+      <Header
+        health={health}
+        showReset={Boolean(job)}
+        onReset={handleReset}
+        onSelectJob={(id) => void loadJobById(id)}
+        activeJobId={job?.id ?? null}
+      />
 
       <main className="mx-auto flex w-full max-w-5xl flex-1 flex-col px-4 pb-16 pt-8 sm:px-6 sm:pt-12 lg:px-8 lg:pt-14">
         {!job && (
