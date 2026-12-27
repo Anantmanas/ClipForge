@@ -53,6 +53,21 @@ async function findYtDlp(): Promise<YtDlpCommand> {
   )
 }
 
+function normalizeLineEndings(text: string): string {
+  return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+}
+
+function stripSurroundingQuotes(value: string): string {
+  const trimmed = value.trim()
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim()
+  }
+  return trimmed
+}
+
 function resolveCookiesFile(tempDir: string): { path: string; cleanup: boolean; source: string } | null {
   const explicitPath = process.env.YTDLP_COOKIES_FILE?.trim()
   if (explicitPath) {
@@ -62,20 +77,36 @@ function resolveCookiesFile(tempDir: string): { path: string; cleanup: boolean; 
     console.warn(`[downloader] YTDLP_COOKIES_FILE is set but file does not exist: ${explicitPath}`)
   }
 
-  const b64 = process.env.YTDLP_COOKIES_B64?.trim()
-  if (b64) {
-    const decoded = Buffer.from(b64, 'base64').toString('utf-8')
-    if (!decoded.includes('youtube.com') && !decoded.includes('Netscape')) {
-      console.warn('[downloader] YTDLP_COOKIES_B64 decoded cleanly, but does not look like a Netscape YouTube cookies.txt file.')
+  const b64Raw = process.env.YTDLP_COOKIES_B64
+  if (b64Raw?.trim()) {
+    const cleaned = stripSurroundingQuotes(b64Raw).replace(/\s+/g, '')
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned) || cleaned.length % 4 !== 0) {
+      console.warn('[downloader] YTDLP_COOKIES_B64 is not valid base64 — ignoring cookies.')
+      return null
     }
-    const cookiesPath = path.join(tempDir, 'yt-cookies.txt')
-    fs.writeFileSync(cookiesPath, decoded, { encoding: 'utf-8', mode: 0o600 })
-    return { path: cookiesPath, cleanup: true, source: 'YTDLP_COOKIES_B64' }
+    try {
+      const decoded = normalizeLineEndings(Buffer.from(cleaned, 'base64').toString('utf-8'))
+      if (!decoded.trim()) {
+        console.warn('[downloader] YTDLP_COOKIES_B64 decoded to an empty string — ignoring cookies.')
+        return null
+      }
+      if (!decoded.includes('youtube.com') && !decoded.includes('Netscape')) {
+        console.warn('[downloader] YTDLP_COOKIES_B64 decoded cleanly, but does not look like a Netscape YouTube cookies.txt file.')
+      }
+      const cookiesPath = path.join(tempDir, 'yt-cookies.txt')
+      fs.writeFileSync(cookiesPath, decoded, { encoding: 'utf-8', mode: 0o600 })
+      return { path: cookiesPath, cleanup: true, source: 'YTDLP_COOKIES_B64' }
+    } catch (err) {
+      console.warn('[downloader] Failed to decode YTDLP_COOKIES_B64:', err instanceof Error ? err.message : String(err))
+      return null
+    }
   }
 
   const raw = process.env.YTDLP_COOKIES?.trim()
   if (raw) {
-    const normalized = raw.includes('\\n') && !raw.includes('\n') ? raw.replace(/\\n/g, '\n') : raw
+    const normalized = normalizeLineEndings(
+      raw.includes('\\n') && !raw.includes('\n') ? raw.replace(/\\n/g, '\n') : raw
+    )
     const cookiesPath = path.join(tempDir, 'yt-cookies.txt')
     fs.writeFileSync(cookiesPath, normalized, { encoding: 'utf-8', mode: 0o600 })
     return { path: cookiesPath, cleanup: true, source: 'YTDLP_COOKIES' }
@@ -132,10 +163,24 @@ export async function downloadVideo(
     `[downloader] yt-dlp ready | js=${hasDeno ? 'deno' : 'node'} | cookies=${cookies?.source ?? 'none'} | proxy=${proxy ? 'set' : 'none'} | pot=${potUrl ? 'set' : 'none'}`
   )
 
+  const configuredClients = process.env.YTDLP_PLAYER_CLIENTS
+    ?.split('|')
+    .map((c) => c.trim())
+    .filter(Boolean)
+
+  const clientList =
+    configuredClients && configuredClients.length > 0
+      ? configuredClients
+      : ['default', 'mweb', 'tv', 'android,web']
+
   const attempts: Array<{ label: string; extraArgs: string[] }> = [
-    { label: 'default', extraArgs: jsRuntimeArgs },
-    { label: 'mweb', extraArgs: [...jsRuntimeArgs, '--extractor-args', 'youtube:player-client=mweb'] },
-    { label: 'tv', extraArgs: [...jsRuntimeArgs, '--extractor-args', 'youtube:player-client=tv'] },
+    ...clientList.map((client) => ({
+      label: client,
+      extraArgs:
+        client === 'default'
+          ? jsRuntimeArgs
+          : [...jsRuntimeArgs, '--extractor-args', `youtube:player_client=${client}`],
+    })),
     { label: 'legacy-no-js-flag', extraArgs: [] },
   ]
 
@@ -196,10 +241,18 @@ export async function downloadVideo(
     }
 
     if (!succeeded) {
-      const hint = !cookies && /not a bot|sign in to confirm/i.test(lastError)
-        ? '\n\nFix on Railway: set YTDLP_COOKIES_B64 (base64-encoded Netscape cookies.txt from a secondary Google account) or YTDLP_PROXY in Service → Variables and redeploy.'
-        : ''
-      throw new Error(`${lastError}${hint}`)
+      const isBotCheck = /not a bot|sign in to confirm|login_required/i.test(lastError)
+      if (isBotCheck && cookies) {
+        throw new Error(
+          `YouTube rejected the configured cookies (${cookies.source}) — they may have expired or been invalidated. Re-export fresh Netscape cookies from a secondary Google account, update ${cookies.source}, and redeploy.`
+        )
+      }
+      if (isBotCheck && !cookies) {
+        throw new Error(
+          `${lastError}\n\nFix on Railway: set YTDLP_COOKIES_B64 (base64-encoded Netscape cookies.txt from a secondary Google account) or YTDLP_PROXY in Service → Variables and redeploy.`
+        )
+      }
+      throw new Error(lastError)
     }
   } finally {
     if (cookies?.cleanup) {
