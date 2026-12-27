@@ -68,6 +68,8 @@ export function UrlDropzone({
 
             <input
               ref={inputRef}
+              id="youtube-url-input"
+              name="youtubeUrl"
               type="url"
               value={url}
               onChange={(e) => onUrlChange(e.target.value)}

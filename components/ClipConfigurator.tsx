@@ -197,12 +197,13 @@ function FramePreview({
 
           {/* Interactive caption bar preview */}
           <div
+            aria-hidden={!addCaptions}
             className={cn(
-              'pointer-events-none absolute inset-x-2.5 bottom-[14%] flex flex-col items-center gap-1 transition-all duration-250',
+              'pointer-events-none absolute inset-x-1.5 bottom-[14%] flex flex-col items-center gap-1 transition-all duration-250',
               addCaptions ? 'translate-y-0 opacity-100' : 'translate-y-2 opacity-0'
             )}
           >
-            <span className="rounded bg-bg/85 px-2 py-0.5 font-mono text-[9px] font-bold tracking-wide text-text shadow-sm">
+            <span className="whitespace-nowrap rounded bg-bg/85 px-1.5 py-0.5 font-mono text-[8px] font-bold tracking-wide text-text shadow-sm">
               WAIT FOR IT…
             </span>
           </div>
