@@ -65,6 +65,7 @@ export default function Home() {
   const [quality, setQuality] = useState<Quality>('720p')
   const [clipDuration, setClipDuration] = useState(30)
   const [addCaptions, setAddCaptions] = useState(true)
+  const [addBroll, setAddBroll] = useState(false)
   const [numClips, setNumClips] = useState(1)
 
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
@@ -276,7 +277,7 @@ export default function Home() {
           quality,
           clipDuration,
           addCaptions,
-          addBroll: false,
+          addBroll,
           numClips,
         }),
       })
@@ -300,7 +301,7 @@ export default function Home() {
     } finally {
       setIsSubmitting(false)
     }
-  }, [url, aspectRatio, quality, clipDuration, addCaptions, numClips, startPolling, fetchHealth, notify])
+  }, [url, aspectRatio, quality, clipDuration, addCaptions, addBroll, numClips, startPolling, fetchHealth, notify])
 
   const handleReset = useCallback(() => {
     stopPolling()
@@ -383,11 +384,13 @@ export default function Home() {
               numClips={numClips}
               clipDuration={clipDuration}
               addCaptions={addCaptions}
+              addBroll={addBroll}
               onAspectRatioChange={setAspectRatio}
               onQualityChange={setQuality}
               onNumClipsChange={setNumClips}
               onClipDurationChange={setClipDuration}
               onAddCaptionsChange={setAddCaptions}
+              onAddBrollChange={setAddBroll}
             />
 
             {/* Value props */}

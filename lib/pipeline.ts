@@ -5,7 +5,8 @@ import { jobStore } from './store'
 import { getOutputDir, getTempDir } from './paths'
 import { downloadVideo } from './video/downloader'
 import { transcribeVideo } from './video/transcriber'
-import { findViralClips, generateCaptions } from './ai/analyzer'
+import { findViralClips, generateCaptions, planBrollMoments } from './ai/analyzer'
+import { prepareBrollSegments } from './video/broll'
 import { renderClip } from './video/processor'
 
 async function progress(jobId: string, status: JobState['status'], pct: number, msg: string) {
@@ -19,10 +20,6 @@ export async function runPipeline(jobId: string, options: JobOptions): Promise<v
   const renderedPaths: string[] = []
 
   try {
-    if (options.addBroll) {
-      console.warn(`[${jobId}] addBroll requested, but B-roll insertion is not yet implemented — skipping.`)
-    }
-
     // 1. Download
     await progress(jobId, 'downloading', 5, 'Downloading video…')
     const maxHeight = options.quality === '720p' ? 720 : 1080
@@ -61,6 +58,17 @@ export async function runPipeline(jobId: string, options: JobOptions): Promise<v
         ? await generateCaptions(segments, clip.startTime, clip.endTime)
         : []
 
+      let broll
+      if (options.addBroll) {
+        await progress(jobId, 'clipping', 57 + Math.round((i / numToRender) * 4), `Preparing AI B-roll for clip ${i + 1} of ${numToRender}…`)
+        const moments = await planBrollMoments(clip.transcript, clip.duration)
+        broll = await prepareBrollSegments({
+          moments,
+          aspectRatio: options.aspectRatio,
+          workDir: path.join(tmp, `broll_${i}`),
+        })
+      }
+
       await progress(jobId, 'rendering', 60 + Math.round((i / numToRender) * 35), `Rendering clip ${i + 1} of ${numToRender}…`)
 
       const clipOutFile = `${jobId}_clip${i + 1}_${options.aspectRatio.replace(':', 'x')}_${options.quality}.mp4`
@@ -74,6 +82,7 @@ export async function runPipeline(jobId: string, options: JobOptions): Promise<v
         aspectRatio: options.aspectRatio,
         quality: options.quality,
         captions: options.addCaptions ? captions : undefined,
+        broll,
       })
 
       renderedPaths.push(clipOutputPath)

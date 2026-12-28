@@ -202,6 +202,7 @@ export function PipelineStepper({ job, onCancel }: PipelineStepperProps) {
             `${job.options.clipDuration}s target`,
             `${job.options.numClips ?? 1} ${(job.options.numClips ?? 1) > 1 ? 'clips' : 'clip'}`,
             job.options.addCaptions ? 'Captions on' : 'Captions off',
+            job.options.addBroll ? 'B-Roll on' : 'B-Roll off',
           ].map((tag) => (
             <span
               key={tag}

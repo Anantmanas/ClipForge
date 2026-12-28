@@ -391,13 +391,137 @@ Find the best viral clip moments.`
   return candidates.sort((a, b) => b.score.total - a.score.total)
 }
 
-// Generate caption segments from transcript segments for a clip window
+// Generate caption segments from transcript segments for a clip window (including overlapping boundary segments)
 export async function generateCaptions(
   segments: TranscriptSegment[],
   startTime: number,
   endTime: number
 ): Promise<Array<{ start: number; end: number; text: string }>> {
   return segments
-    .filter(s => s.start >= startTime && s.end <= endTime)
-    .map(s => ({ start: s.start, end: s.end, text: s.text }))
+    .filter((s) => s.end > startTime && s.start < endTime && s.text.trim().length > 0)
+    .map((s) => ({
+      start: Math.max(startTime, s.start),
+      end: Math.min(endTime, s.end),
+      text: s.text.trim(),
+    }))
+    .filter((s) => s.end - s.start > 0.05)
+}
+
+export interface BrollMoment {
+  startOffset: number
+  duration: number
+  query: string
+  label: string
+}
+
+function fallbackBrollMoments(transcript: string, clipDuration: number): BrollMoment[] {
+  const stopWords = new Set([
+    'that', 'this', 'with', 'from', 'your', 'have', 'they', 'them', 'were', 'been',
+    'what', 'when', 'where', 'which', 'about', 'there', 'their', 'would', 'could',
+    'should', 'into', 'just', 'like', 'more', 'some', 'very', 'really', 'going',
+    'because', 'people', 'think', 'know', 'make', 'want', 'actually', 'thing',
+  ])
+  const words = transcript
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 4 && !stopWords.has(w))
+
+  const uniq: string[] = []
+  for (const w of words) {
+    if (!uniq.includes(w)) uniq.push(w)
+    if (uniq.length >= 4) break
+  }
+
+  const firstQuery = uniq.slice(0, 2).join(' ') || 'cinematic technology'
+  const secondQuery = uniq.slice(2, 4).join(' ') || 'abstract motion'
+  const cutawayDur = Math.min(3.2, Math.max(2, clipDuration * 0.14))
+  const firstStart = Math.max(1.5, Number((clipDuration * 0.22).toFixed(1)))
+  const secondStart = Math.max(firstStart + cutawayDur + 2, Number((clipDuration * 0.62).toFixed(1)))
+
+  const moments: BrollMoment[] = [
+    { startOffset: firstStart, duration: cutawayDur, query: firstQuery, label: firstQuery.toUpperCase() },
+  ]
+  if (secondStart + cutawayDur < clipDuration - 1) {
+    moments.push({
+      startOffset: secondStart,
+      duration: cutawayDur,
+      query: secondQuery,
+      label: secondQuery.toUpperCase(),
+    })
+  }
+  return moments
+}
+
+export async function planBrollMoments(
+  transcript: string,
+  clipDuration: number
+): Promise<BrollMoment[]> {
+  if (clipDuration < 6) return []
+
+  const prompt = `Pick 2 short visual B-roll cutaway moments for a ${Math.round(clipDuration)}s short-form video clip.
+Transcript: "${transcript.slice(0, 1200)}"
+
+Return ONLY valid JSON:
+{
+  "moments": [
+    { "startOffset": <number in seconds between 1.5 and ${Math.max(2, Math.round(clipDuration - 5))}>, "duration": <2.5 to 3.5>, "query": "<2-3 word stock video search phrase>", "label": "<1-3 word uppercase topic tag>" }
+  ]
+}`
+
+  try {
+    const baseURL = process.env.AI_BASE_URL ?? ''
+    const geminiApiKey = process.env.GEMINI_API_KEY ?? process.env.OPENAI_API_KEY
+    let raw = ''
+
+    if (baseURL.includes('googleapis') && geminiApiKey) {
+      raw = await callGeminiInteractions(
+        geminiApiKey,
+        getModel(),
+        'You are a short-form video editor. Return ONLY valid JSON.',
+        prompt
+      )
+    } else {
+      const { client } = getClient()
+      const res = await client.chat.completions.create({
+        model: getModel(),
+        messages: [
+          { role: 'system', content: 'You are a short-form video editor. Return ONLY valid JSON.' },
+          { role: 'user', content: prompt },
+        ],
+        temperature: 0.3,
+        max_tokens: 400,
+      })
+      raw = res.choices[0]?.message?.content ?? ''
+    }
+
+    if (raw) {
+      const parsed = JSON.parse(extractJsonPayload(raw)) as {
+        moments?: Array<{ startOffset?: number; duration?: number; query?: string; label?: string }>
+      }
+      const valid = (parsed.moments ?? [])
+        .filter(
+          (m) =>
+            typeof m.startOffset === 'number' &&
+            typeof m.duration === 'number' &&
+            m.startOffset >= 1 &&
+            m.startOffset + m.duration <= clipDuration - 0.5 &&
+            typeof m.query === 'string' &&
+            m.query.trim().length > 0
+        )
+        .slice(0, 2)
+        .map((m) => ({
+          startOffset: Number(m.startOffset!.toFixed(2)),
+          duration: Math.max(2, Math.min(4, Number(m.duration!.toFixed(2)))),
+          query: m.query!.trim().slice(0, 40),
+          label: (m.label?.trim() || m.query!.trim()).slice(0, 22).toUpperCase(),
+        }))
+
+      if (valid.length > 0) return valid
+    }
+  } catch (err) {
+    console.warn('[analyzer] B-roll planning fell back to keyword extraction:', err instanceof Error ? err.message : String(err))
+  }
+
+  return fallbackBrollMoments(transcript, clipDuration)
 }

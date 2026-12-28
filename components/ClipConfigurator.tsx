@@ -143,11 +143,13 @@ function FramePreview({
   quality,
   clipDuration,
   addCaptions,
+  addBroll,
 }: {
   aspectRatio: AspectRatio
   quality: Quality
   clipDuration: number
   addCaptions: boolean
+  addBroll: boolean
 }) {
   const [scrubPct, setScrubPct] = useState<number | null>(null)
 
@@ -195,6 +197,17 @@ function FramePreview({
             {aspectRatio}
           </div>
 
+          {/* B-Roll badge */}
+          <div
+            aria-hidden={!addBroll}
+            className={cn(
+              'pointer-events-none absolute right-2 top-2 rounded bg-accent/90 px-1.5 py-0.5 font-mono text-[8px] font-bold tracking-wider text-bg transition-all duration-200',
+              addBroll ? 'scale-100 opacity-100' : 'scale-90 opacity-0'
+            )}
+          >
+            B-ROLL
+          </div>
+
           {/* Interactive caption bar preview */}
           <div
             aria-hidden={!addCaptions}
@@ -235,11 +248,13 @@ interface ClipConfiguratorProps {
   numClips: number
   clipDuration: number
   addCaptions: boolean
+  addBroll: boolean
   onAspectRatioChange: (v: AspectRatio) => void
   onQualityChange: (v: Quality) => void
   onNumClipsChange: (v: number) => void
   onClipDurationChange: (v: number) => void
   onAddCaptionsChange: (v: boolean) => void
+  onAddBrollChange: (v: boolean) => void
 }
 
 const DURATION_PRESETS = [20, 30, 45]
@@ -250,11 +265,13 @@ export function ClipConfigurator({
   numClips,
   clipDuration,
   addCaptions,
+  addBroll,
   onAspectRatioChange,
   onQualityChange,
   onNumClipsChange,
   onClipDurationChange,
   onAddCaptionsChange,
+  onAddBrollChange,
 }: ClipConfiguratorProps) {
   return (
     <SpotlightCard className="p-4 sm:p-6">
@@ -355,12 +372,10 @@ export function ClipConfigurator({
               icon={<Captions className="h-4 w-4" />}
             />
             <StudioSwitch
-              checked={false}
-              onChange={() => {}}
-              disabled
+              checked={addBroll}
+              onChange={onAddBrollChange}
               label="AI B-Roll"
-              description="Automatic cutaway overlays"
-              badge="Soon"
+              description="Smart visual cutaways & punch-in zooms"
               icon={<Sparkles className="h-4 w-4" />}
             />
           </div>
@@ -371,6 +386,7 @@ export function ClipConfigurator({
           quality={quality}
           clipDuration={clipDuration}
           addCaptions={addCaptions}
+          addBroll={addBroll}
         />
       </div>
     </SpotlightCard>
