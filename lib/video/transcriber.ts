@@ -8,6 +8,7 @@ import { resolveFFmpegPath } from './ffmpeg-bin'
 
 const execFileAsync = promisify(execFile)
 const MAX_UPLOAD_BYTES = 24.5 * 1024 * 1024 // Stay safely under Groq/OpenAI 25 MB upload limit
+let cachedLocalWhisperMissing = false
 
 async function extractAudio(videoPath: string, audioPath: string): Promise<void> {
   const ffmpegBin = resolveFFmpegPath()
@@ -15,6 +16,7 @@ async function extractAudio(videoPath: string, audioPath: string): Promise<void>
   await execFileAsync(
     ffmpegBin,
     [
+      '-threads', '0',
       '-i', videoPath,
       '-vn',
       '-ar', '16000',
@@ -79,6 +81,10 @@ async function transcribeWithOpenAI(audioPath: string): Promise<TranscriptSegmen
 }
 
 async function tryLocalWhisper(audioPath: string): Promise<TranscriptSegment[] | null> {
+  // Skip probing missing local binaries when cloud Whisper API keys are configured
+  if (process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY || cachedLocalWhisperMissing) {
+    return null
+  }
   const candidates = ['whisper', 'whisper.cpp', '/usr/local/bin/whisper']
   for (const bin of candidates) {
     try {
@@ -107,31 +113,44 @@ async function tryLocalWhisper(audioPath: string): Promise<TranscriptSegment[] |
       // try next
     }
   }
+  cachedLocalWhisperMissing = true
   return null
 }
 
 export async function transcribeVideo(
-  videoPath: string,
+  mediaPath: string,
   tempDir: string
 ): Promise<TranscriptSegment[]> {
   fs.mkdirSync(tempDir, { recursive: true })
-  const audioPath = path.join(tempDir, `audio_${Date.now()}.mp3`)
+  const isAlreadySmallMp3 =
+    mediaPath.toLowerCase().endsWith('.mp3') &&
+    fs.existsSync(mediaPath) &&
+    fs.statSync(mediaPath).size <= MAX_UPLOAD_BYTES
+
+  const extractedPath = isAlreadySmallMp3
+    ? null
+    : path.join(tempDir, `audio_${Date.now()}.mp3`)
+  const audioPath = extractedPath ?? mediaPath
 
   try {
-    await extractAudio(videoPath, audioPath)
+    if (extractedPath) {
+      await extractAudio(mediaPath, extractedPath)
+    }
 
-    // Try local whisper first (free)
+    // Try local whisper only when no cloud API key is configured
     const localResult = await tryLocalWhisper(audioPath)
     if (localResult && localResult.length > 0) return localResult
 
     // Fall back to OpenAI/Groq Whisper API
     return await transcribeWithOpenAI(audioPath)
   } finally {
-    // Guard cleanup so it never masks an original pipeline error
-    try {
-      if (fs.existsSync(audioPath)) fs.unlinkSync(audioPath)
-    } catch {
-      // non-fatal
+    // Guard cleanup so it never deletes the caller's original mediaPath or masks an error
+    if (extractedPath) {
+      try {
+        if (fs.existsSync(extractedPath)) fs.unlinkSync(extractedPath)
+      } catch {
+        // non-fatal
+      }
     }
   }
 }

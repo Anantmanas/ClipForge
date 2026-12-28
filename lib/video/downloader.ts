@@ -14,12 +14,29 @@ export interface DownloadResult {
   height: number
 }
 
+export interface AudioDownloadResult {
+  filePath: string
+  title: string
+  duration: number
+}
+
+export interface SectionDownloadResult {
+  filePath: string
+  sourceOffset: number
+}
+
 interface YtDlpCommand {
   bin: string
   prefixArgs: string[]
 }
 
+let cachedYtDlp: YtDlpCommand | null = null
+let cachedHasDeno: boolean | null = null
+let lastWorkingClient: string | null = null
+
 async function findYtDlp(): Promise<YtDlpCommand> {
+  if (cachedYtDlp) return cachedYtDlp
+
   const localAppData = process.env.LOCALAPPDATA
   const binaryCandidates = [
     process.env.YTDLP_PATH,
@@ -34,7 +51,6 @@ async function findYtDlp(): Promise<YtDlpCommand> {
 
   const candidates: YtDlpCommand[] = [
     ...binaryCandidates.map((bin) => ({ bin, prefixArgs: [] })),
-    // Fallback to Python module when standalone yt-dlp.exe is blocked or unavailable
     { bin: 'python', prefixArgs: ['-m', 'yt_dlp'] },
     { bin: 'python3', prefixArgs: ['-m', 'yt_dlp'] },
     { bin: 'py', prefixArgs: ['-m', 'yt_dlp'] },
@@ -43,6 +59,7 @@ async function findYtDlp(): Promise<YtDlpCommand> {
   for (const cmd of candidates) {
     try {
       await execFileAsync(cmd.bin, [...cmd.prefixArgs, '--version'], { timeout: 10_000 })
+      cachedYtDlp = cmd
       return cmd
     } catch {
       // try next
@@ -115,13 +132,15 @@ function resolveCookiesFile(tempDir: string): { path: string; cleanup: boolean; 
   return null
 }
 
-async function hasBinary(bin: string): Promise<boolean> {
+async function hasDenoRuntime(): Promise<boolean> {
+  if (cachedHasDeno !== null) return cachedHasDeno
   try {
-    await execFileAsync(bin, ['--version'], { timeout: 5_000 })
-    return true
+    await execFileAsync('deno', ['--version'], { timeout: 5_000 })
+    cachedHasDeno = true
   } catch {
-    return false
+    cachedHasDeno = false
   }
+  return cachedHasDeno
 }
 
 function isRetryableYouTubeError(msg: string): boolean {
@@ -137,14 +156,15 @@ function isRetryableYouTubeError(msg: string): boolean {
   )
 }
 
-export async function downloadVideo(
-  url: string,
-  outputDir: string,
-  jobId: string,
-  maxHeight = 1080
-): Promise<DownloadResult> {
+async function runYtDlpWithFallback(params: {
+  url: string
+  outputDir: string
+  extraArgs: string[]
+  timeoutMs?: number
+}): Promise<void> {
+  const { url, outputDir, extraArgs, timeoutMs = 300_000 } = params
   fs.mkdirSync(outputDir, { recursive: true })
-  const outputTemplate = path.join(outputDir, `${jobId}.%(ext)s`)
+
   const ytdlp = await findYtDlp()
   const ffmpegBin = resolveFFmpegPath()
   const ffmpegArgs = ffmpegBin !== 'ffmpeg' ? ['--ffmpeg-location', path.dirname(ffmpegBin)] : []
@@ -155,8 +175,7 @@ export async function downloadVideo(
   const potUrl = process.env.YTDLP_POT_URL?.trim().replace(/\/+$/, '')
   const potArgs = potUrl ? ['--extractor-args', `youtubepot-bgutilhttp:base_url=${potUrl}`] : []
 
-  // Prefer Deno (yt-dlp default); explicitly enable Node.js when Deno is unavailable.
-  const hasDeno = await hasBinary('deno')
+  const hasDeno = await hasDenoRuntime()
   const jsRuntimeArgs = hasDeno ? [] : ['--js-runtimes', 'node']
 
   let potStatus = 'none'
@@ -177,20 +196,25 @@ export async function downloadVideo(
     .map((c) => c.trim())
     .filter(Boolean)
 
-  const clientList =
+  const baseClients =
     configuredClients && configuredClients.length > 0
       ? configuredClients
       : ['default', 'mweb', 'tv', 'android,web']
 
-  const attempts: Array<{ label: string; extraArgs: string[] }> = [
+  // Put lastWorkingClient first so subsequent downloads avoid failing through earlier strategies
+  const clientList = lastWorkingClient && baseClients.includes(lastWorkingClient)
+    ? [lastWorkingClient, ...baseClients.filter((c) => c !== lastWorkingClient)]
+    : baseClients
+
+  const attempts: Array<{ label: string; clientArgs: string[] }> = [
     ...clientList.map((client) => ({
       label: client,
-      extraArgs:
+      clientArgs:
         client === 'default'
           ? jsRuntimeArgs
           : [...jsRuntimeArgs, '--extractor-args', `youtube:player_client=${client}`],
     })),
-    { label: 'legacy-no-js-flag', extraArgs: [] },
+    { label: 'legacy-no-js-flag', clientArgs: [] },
   ]
 
   let lastError = ''
@@ -198,7 +222,6 @@ export async function downloadVideo(
 
   try {
     for (const attempt of attempts) {
-      // Only run the legacy no-flag fallback when an older yt-dlp rejects --js-runtimes
       if (attempt.label === 'legacy-no-js-flag' && (jsRuntimeArgs.length === 0 || !lastError.toLowerCase().includes('unknown option'))) {
         continue
       }
@@ -213,17 +236,9 @@ export async function downloadVideo(
             ...cookiesArgs,
             ...proxyArgs,
             ...potArgs,
-            ...attempt.extraArgs,
-            '-f',
-            `bv*[height<=${maxHeight}]+ba/b[height<=${maxHeight}]/bv*+ba/b`,
-            '-S',
-            'ext:mp4:m4a',
-            '--merge-output-format',
-            'mp4',
-            '--write-info-json',
+            ...attempt.clientArgs,
+            ...extraArgs,
             '--no-progress',
-            '-o',
-            outputTemplate,
             '--no-playlist',
             '--no-warnings',
             '--',
@@ -231,9 +246,12 @@ export async function downloadVideo(
           ],
           {
             maxBuffer: 20 * 1024 * 1024,
-            timeout: 300_000,
+            timeout: timeoutMs,
           }
         )
+        if (attempt.label !== 'legacy-no-js-flag') {
+          lastWorkingClient = attempt.label
+        }
         succeeded = true
         break
       } catch (err) {
@@ -272,31 +290,149 @@ export async function downloadVideo(
       }
     }
   }
+}
 
+function readAndCleanupInfoJson(outputDir: string, prefix: string): {
+  title?: string
+  duration?: number
+  width?: number
+  height?: number
+} {
   const entries = fs.readdirSync(outputDir)
+  const infoFile = entries.find((f) => f.startsWith(prefix) && f.endsWith('.info.json'))
+  if (!infoFile) return {}
 
-  // Find the downloaded mp4 file
-  const files = entries.filter(f => f.startsWith(jobId) && f.endsWith('.mp4'))
-  if (files.length === 0) {
-    throw new Error('Download completed but no mp4 file found')
+  const infoPath = path.join(outputDir, infoFile)
+  try {
+    return JSON.parse(fs.readFileSync(infoPath, 'utf-8'))
+  } catch (err) {
+    console.warn('[downloader] Failed to parse info.json:', err)
+    return {}
+  } finally {
+    try {
+      fs.unlinkSync(infoPath)
+    } catch {
+      // non-fatal cleanup
+    }
+  }
+}
+
+export async function downloadAudio(
+  url: string,
+  outputDir: string,
+  jobId: string
+): Promise<AudioDownloadResult> {
+  const prefix = `${jobId}_audio`
+  const outputTemplate = path.join(outputDir, `${prefix}.%(ext)s`)
+
+  await runYtDlpWithFallback({
+    url,
+    outputDir,
+    extraArgs: [
+      '-f',
+      'ba/b',
+      '--write-info-json',
+      '-o',
+      outputTemplate,
+    ],
+    timeoutMs: 120_000,
+  })
+
+  const info = readAndCleanupInfoJson(outputDir, prefix)
+  const entries = fs.readdirSync(outputDir)
+  const audioFile = entries.find(
+    (f) =>
+      f.startsWith(`${prefix}.`) &&
+      !f.endsWith('.info.json') &&
+      !f.endsWith('.part') &&
+      !f.endsWith('.ytdl')
+  )
+  if (!audioFile) {
+    throw new Error('Audio download completed but no audio file found')
   }
 
-  // Read metadata written by --write-info-json
-  let info: { title?: string; duration?: number; width?: number; height?: number } = {}
-  const infoFile = entries.find(f => f.startsWith(jobId) && f.endsWith('.info.json'))
-  if (infoFile) {
-    const infoPath = path.join(outputDir, infoFile)
-    try {
-      info = JSON.parse(fs.readFileSync(infoPath, 'utf-8'))
-    } catch (err) {
-      console.warn('[downloader] Failed to parse info.json:', err)
-    } finally {
-      try {
-        fs.unlinkSync(infoPath)
-      } catch {
-        // non-fatal cleanup
-      }
-    }
+  return {
+    filePath: path.join(outputDir, audioFile),
+    title: info.title ?? 'Unknown',
+    duration: info.duration ?? 0,
+  }
+}
+
+export async function downloadVideoSection(
+  url: string,
+  outputDir: string,
+  jobId: string,
+  clipIdx: number,
+  maxHeight: number,
+  startSec: number,
+  endSec: number
+): Promise<SectionDownloadResult> {
+  const padStart = Math.max(0, Math.floor(startSec) - 1)
+  const padEnd = Math.ceil(endSec) + 1
+  const prefix = `${jobId}_sec${clipIdx}`
+  const outputTemplate = path.join(outputDir, `${prefix}.%(ext)s`)
+
+  await runYtDlpWithFallback({
+    url,
+    outputDir,
+    extraArgs: [
+      '--download-sections',
+      `*${padStart}-${padEnd}`,
+      '--force-keyframes-at-cuts',
+      '-f',
+      `bv*[height<=${maxHeight}]+ba/b[height<=${maxHeight}]/bv*+ba/b`,
+      '-S',
+      'ext:mp4:m4a',
+      '--merge-output-format',
+      'mp4',
+      '-o',
+      outputTemplate,
+    ],
+    timeoutMs: 180_000,
+  })
+
+  const entries = fs.readdirSync(outputDir)
+  const mp4File = entries.find((f) => f.startsWith(`${prefix}.`) && f.endsWith('.mp4'))
+  if (!mp4File) {
+    throw new Error('Section download completed but no mp4 file found')
+  }
+
+  return {
+    filePath: path.join(outputDir, mp4File),
+    sourceOffset: padStart,
+  }
+}
+
+export async function downloadVideo(
+  url: string,
+  outputDir: string,
+  jobId: string,
+  maxHeight = 1080
+): Promise<DownloadResult> {
+  const outputTemplate = path.join(outputDir, `${jobId}.%(ext)s`)
+
+  await runYtDlpWithFallback({
+    url,
+    outputDir,
+    extraArgs: [
+      '-f',
+      `bv*[height<=${maxHeight}]+ba/b[height<=${maxHeight}]/bv*+ba/b`,
+      '-S',
+      'ext:mp4:m4a',
+      '--merge-output-format',
+      'mp4',
+      '--write-info-json',
+      '-o',
+      outputTemplate,
+    ],
+    timeoutMs: 300_000,
+  })
+
+  const info = readAndCleanupInfoJson(outputDir, jobId)
+  const entries = fs.readdirSync(outputDir)
+  const files = entries.filter((f) => f.startsWith(`${jobId}.`) && f.endsWith('.mp4'))
+  if (files.length === 0) {
+    throw new Error('Download completed but no mp4 file found')
   }
 
   return {

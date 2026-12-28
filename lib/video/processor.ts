@@ -252,13 +252,26 @@ export async function renderClip(params: {
   quality: Quality
   captions?: Caption[]
   broll?: PreparedBrollSegment[]
+  sourceOffset?: number
 }): Promise<void> {
-  const { inputPath, outputPath, startTime, endTime, aspectRatio, quality, captions, broll } = params
+  const {
+    inputPath,
+    outputPath,
+    startTime,
+    endTime,
+    aspectRatio,
+    quality,
+    captions,
+    broll,
+    sourceOffset = 0,
+  } = params
   fs.mkdirSync(path.dirname(outputPath), { recursive: true })
 
   const { width: outWidth, height: outHeight } = getOutputDimensions(quality, aspectRatio)
   const duration = Math.max(0.5, endTime - startTime)
-  console.log(`[processor] Rendering clip: ${aspectRatio} ${quality} (${outWidth}x${outHeight}) | captions=${captions?.length ?? 0} | broll=${broll?.length ?? 0}`)
+  const seekTime = Math.max(0, Number((startTime - sourceOffset).toFixed(3)))
+  const preset = quality === '1080p' ? 'faster' : 'veryfast'
+  console.log(`[processor] Rendering clip: ${aspectRatio} ${quality} (${outWidth}x${outHeight}) | preset=${preset} | seek=${seekTime}s | captions=${captions?.length ?? 0} | broll=${broll?.length ?? 0}`)
 
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clipforge-render-'))
 
@@ -285,7 +298,7 @@ export async function renderClip(params: {
 
     if (stockBroll.length > 0) {
       // Multi-input filter_complex: composite stock B-roll video cutaways, keep original audio, draw captions on top
-      const inputArgs: string[] = ['-ss', String(startTime), '-i', inputPath, '-t', String(duration)]
+      const inputArgs: string[] = ['-ss', String(seekTime), '-i', inputPath, '-t', String(duration)]
       for (const b of stockBroll) {
         inputArgs.push('-stream_loop', '-1', '-i', b.videoPath!)
       }
@@ -322,8 +335,9 @@ export async function renderClip(params: {
           '-filter_complex_script', filterComplexPath,
           '-map', `[${currentLabel}]`,
           '-map', '0:a?',
+          '-threads', '0',
           '-c:v', 'libx264',
-          '-preset', quality === '1080p' ? 'medium' : 'fast',
+          '-preset', preset,
           '-crf', quality === '1080p' ? '18' : '20',
           '-c:a', 'aac',
           '-b:a', '128k',
@@ -349,12 +363,13 @@ export async function renderClip(params: {
       await execFileAsync(
         ffmpeg,
         [
-          '-ss', String(startTime),
+          '-ss', String(seekTime),
           '-i', inputPath,
           '-t', String(duration),
           '-filter_script:v', filterScriptPath,
+          '-threads', '0',
           '-c:v', 'libx264',
-          '-preset', quality === '1080p' ? 'medium' : 'fast',
+          '-preset', preset,
           '-crf', quality === '1080p' ? '18' : '20',
           '-c:a', 'aac',
           '-b:a', '128k',
